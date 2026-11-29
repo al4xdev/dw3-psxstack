@@ -310,6 +310,7 @@ int main(int argc, char **argv) {
     int subpixel = 1;
     int fill = 0;
     int fmv_autocrop = 0;
+    int hide_cursor = 0;
     const char *config = NULL;
     PortFilter filter = PORT_FILTER_DEFAULTS;
     int print_settings = 0, print_mods = 0, script_mods = 0;
@@ -338,6 +339,7 @@ int main(int argc, char **argv) {
         fullscreen = port_settings.fullscreen;
         fill = port_settings.fill;
         fmv_autocrop = port_settings.fmv_autocrop;
+        hide_cursor = port_settings.hide_cursor;
         /* The renderer the file asks for, as the default --renderer overrides below. It used to be read into `gpu`
          * alone, which only --print-settings ever looked at: a file saying "gpu" ran software. */
         renderer = port_settings.gles ? "gles" : port_settings.gpu ? "gpu" : "software";
@@ -557,6 +559,7 @@ int main(int argc, char **argv) {
         eff.fullscreen = fullscreen;
         eff.fill = fill;
         eff.fmv_autocrop = fmv_autocrop;
+        eff.hide_cursor = hide_cursor;
         eff.mute = mute;
         eff.watchdog = port_watchdog_sec;
         eff.refresh = refresh;
@@ -591,6 +594,7 @@ int main(int argc, char **argv) {
     port_video_set_filter(&filter);
     port_video_set_fill(fill);
     port_video_set_fmv_autocrop(fmv_autocrop);
+    port_video_set_hide_cursor(hide_cursor);
     if (window && !port_video_available()) {
         fprintf(stderr, "port: --window: this build has no window: configure with -DPSXSTACK_SDL=ON "
                         "(port/README.md \"The window\")\n");

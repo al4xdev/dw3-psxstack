@@ -91,6 +91,7 @@ static PortFilter video_filter;         /* --filter / video.filter: the hardware
 static int video_fill;                  /* --fill / video.fill: fill output preserving aspect (0: integer scale) */
 #endif
 static int video_fmv_autocrop;
+static int video_hide_cursor; /* video.hide_cursor: no mouse cursor over a fullscreen window (the game never uses it) */
 static int video_crop_active;
 static int video_crop_aspect[2] = { 4, 3 };
 static struct {
@@ -399,6 +400,10 @@ void port_video_set_fmv_autocrop(int on) {
     }
 }
 
+void port_video_set_hide_cursor(int on) {
+    video_hide_cursor = on != 0;
+}
+
 int port_video_gpu_screenshot_add(const char *spec) {
     char *end;
     long frame = strtol(spec, &end, 0);
@@ -646,9 +651,25 @@ static void video_wide_follow(void) {
     render_gpu_wide_set_aspect(w, h);
 }
 
+/* Hidden only while fullscreen: in a window the cursor is the player's way to move or close it. */
+static void video_cursor_apply(void) {
+    static int hidden;
+    int want = video_hide_cursor && video_window != NULL && (SDL_GetWindowFlags(video_window) & SDL_WINDOW_FULLSCREEN) != 0;
+
+    if (want != hidden) {
+        hidden = want;
+        if (want) {
+            SDL_HideCursor();
+        } else {
+            SDL_ShowCursor();
+        }
+    }
+}
+
 static void video_present(void) {
     SDL_FRect dst;
     int ow, oh;
+    video_cursor_apply();
     if (video_gpu) {
         if (render_gpu_present(video_pixels, video_gpu_width(), video_h, video_vram ? video_vram_xy : NULL,
                                video_dest_rect)) {
