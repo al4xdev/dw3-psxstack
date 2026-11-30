@@ -28,7 +28,8 @@
  * report of kind `abort` and exits 3, UCRT's status for abort. The watchdog's thread (platform.c) suspends the main
  * thread and reports its registers and stack (port_crash_watchdog_fire), as SIGALRM's handler does on POSIX.
  * Addresses are relative to the image base (exe+0x...): scripts/symbolize.py resolves them with llvm-symbolizer and
- * the PDB. */
+ * the PDB. A Windows frame in another DLL reads name.dll+0xRVA (the driver or system DLL), and stays a bare address
+ * with "?" when the DLL has no export name. */
 #ifndef _WIN32
 #define _GNU_SOURCE
 #ifdef __ANDROID__
@@ -129,15 +130,63 @@ static void cw_hex(unsigned long long v, int digits) {
     cw_str(buf + i);
 }
 
-/* A code address: exe+0x... when inside the executable, else the raw address with "?". */
+#ifdef _WIN32
+/* The DLL that holds a code address, as "name.dll+0xRVA", or 0 when it cannot be told. A frame outside the exe is a
+ * driver or system DLL (d3d12, the GPU's user-mode driver): a bare "0x7ff... ?" hid which one the 0.9.2 battle crashes
+ * ran in. No GetModuleFileName or loader call, because the crashing thread may hold the loader lock: VirtualQuery gives
+ * the image base and the name is the one in its export directory (every driver exports; a DLL without one stays "?"). */
+static int cw_module(uintptr_t a) {
+    MEMORY_BASIC_INFORMATION mbi;
+    const char *base, *name;
+    const IMAGE_DOS_HEADER *dos;
+    const IMAGE_NT_HEADERS *nt;
+    const IMAGE_DATA_DIRECTORY *dir;
+    const IMAGE_EXPORT_DIRECTORY *exp;
+    DWORD rva;
+    if (VirtualQuery((const void *)a, &mbi, sizeof(mbi)) == 0 || mbi.Type != MEM_IMAGE || mbi.AllocationBase == NULL) {
+        return 0;
+    }
+    base = (const char *)mbi.AllocationBase;
+    dos = (const IMAGE_DOS_HEADER *)base;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 4096) {
+        return 0;
+    }
+    nt = (const IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_EXPORT) {
+        return 0;
+    }
+    dir = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (dir->VirtualAddress == 0 || dir->VirtualAddress >= nt->OptionalHeader.SizeOfImage) {
+        return 0;
+    }
+    exp = (const IMAGE_EXPORT_DIRECTORY *)(base + dir->VirtualAddress);
+    rva = exp->Name;
+    if (rva == 0 || rva >= nt->OptionalHeader.SizeOfImage) {
+        return 0;
+    }
+    name = base + rva;
+    cw_str(name); /* a NUL-terminated ASCII name in the mapped image; cw_str cuts it to the buffer */
+    cw_str("+");
+    cw_hex(a - (uintptr_t)base, 1);
+    return 1;
+}
+#endif
+
+/* A code address: exe+0x... when inside the executable; on Windows dll+0x... for another module; else the raw address
+ * with "?". */
 static void cw_addr(uintptr_t a) {
     if (a >= crash_exe_lo && a < crash_exe_hi) {
         cw_str("exe+");
         cw_hex(a - crash_exe_base, 1);
-    } else {
-        cw_hex(a, 1);
-        cw_str(" ?");
+        return;
     }
+#ifdef _WIN32
+    if (cw_module(a)) {
+        return;
+    }
+#endif
+    cw_hex(a, 1);
+    cw_str(" ?");
 }
 
 /* The civil date of a Unix time (UTC), without localtime (Howard Hinnant's days-to-civil). */
