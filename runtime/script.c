@@ -41,10 +41,11 @@ typedef enum ScriptStepType {
     SCRIPT_RESET,
     SCRIPT_CHECKPOINT,
     SCRIPT_VRAM,
+    SCRIPT_WRITE_MEM,
 } ScriptStepType;
 
 static const char *const script_type_names[] = {
-    "wait_stage", "wait_map", "wait_mem", "wait_frames", "press", "walk", "reset", "checkpoint", "vram",
+    "wait_stage", "wait_map", "wait_mem", "wait_frames", "press", "walk", "reset", "checkpoint", "vram", "write_mem",
 };
 
 /* The PS1 pad's button names by bit (PCSX.CONSTS.PAD.BUTTON; psyq.h psyq_pad_set). */
@@ -81,6 +82,9 @@ typedef struct ScriptStep {
     u16 buttons;   /* press */
     double x, y, tol; /* walk */
     char *name;    /* checkpoint, vram (default "unnamed") */
+    u32 addr;      /* write_mem: `len` bytes of `data` at `addr` */
+    u8 *data;
+    int len;
 } ScriptStep;
 
 static char *script_name;
@@ -285,6 +289,48 @@ static void script_load_step(const PortJson *obj, ScriptStep *s, long default_ti
         break;
     case SCRIPT_RESET:
         break;
+    case SCRIPT_WRITE_MEM: {
+        const PortJson *data = port_json_get(obj, "data");
+        long long addr, size = 4, value;
+        int i;
+        script_int(obj, "addr", &addr, 1, step);
+        if (addr < 0 || addr > 0xFFFFFFFFLL) {
+            script_error(step, "write_mem: `addr` 0x%llX is not a 32-bit address", addr);
+        }
+        s->addr = (u32)addr;
+        if (data != NULL) {
+            /* raw bytes in memory order: "0038030000c40100" */
+            size_t n;
+            if (data->type != PORT_JSON_STRING || (n = strlen(data->string)) == 0 || n % 2 != 0 || n > 512 ||
+                strspn(data->string, "0123456789abcdefABCDEF") != n || port_json_get(obj, "value") != NULL) {
+                script_error(step, "write_mem: `data` is an even-length hex string (at most 256 bytes), without `value`");
+            }
+            s->len = (int)(n / 2);
+            s->data = malloc((size_t)s->len);
+            if (s->data == NULL) {
+                port_fatal("script: out of memory");
+            }
+            for (i = 0; i < s->len; i++) {
+                char byte[3] = { data->string[2 * i], data->string[2 * i + 1], '\0' };
+                s->data[i] = (u8)strtoul(byte, NULL, 16);
+            }
+        } else {
+            script_int(obj, "value", &value, 1, step);
+            script_int(obj, "size", &size, 0, step);
+            if (size != 1 && size != 2 && size != 4) {
+                script_error(step, "write_mem: `size` must be 1, 2 or 4");
+            }
+            s->len = (int)size;
+            s->data = malloc((size_t)s->len);
+            if (s->data == NULL) {
+                port_fatal("script: out of memory");
+            }
+            for (i = 0; i < s->len; i++) { /* little-endian, as the PS1 */
+                s->data[i] = (u8)((unsigned long long)value >> (8 * i));
+            }
+        }
+        break;
+    }
     case SCRIPT_VRAM:
         s->frames = script_frames(obj, "frames", 1, 0, step);
         if (s->frames == 0) {
@@ -482,6 +528,26 @@ static int script_run_step(const ScriptStep *s, int *instant) {
         port_savestate_checkpoint(s->name); /* --save-state NAME:FILE */
         *instant = 1;
         return 1;
+    case SCRIPT_WRITE_MEM: {
+        /* byte by byte, so that a run of bytes may cross what the state map maps as separate fields; fatal (status 1)
+         * when an address is not mapped, as a wait_mem's */
+        int i;
+        for (i = 0; i < s->len; i++) {
+            u32 a = s->addr + (u32)i;
+            u8 *p = NULL;
+            if (a >= PORT_SLOT1_BASE && a - PORT_SLOT1_BASE < PORT_ARENA_SIZE) {
+                p = (u8 *)port_arena_base() + (a - PORT_SLOT1_BASE);
+            } else {
+                p = game_state_host(a, 1);
+            }
+            if (p == NULL) {
+                port_fatal("script: step %d: write_mem: 0x%08X is not an address the port maps", number, a);
+            }
+            *p = s->data[i];
+        }
+        *instant = 1;
+        return 1;
+    }
     case SCRIPT_RESET:
         /* run.lua: held = {}, PCSX.hardResetEmulator() (RAM cleared, the memory cards kept), done but not instant: the
          * frame ends as any other (the released pad, the input trace, the end of the script), then port_script_frame

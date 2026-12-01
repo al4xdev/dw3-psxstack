@@ -413,7 +413,7 @@ by the stack's CI: it needs a game, its disc and its pinned emulator.
 - **`run.lua`** is the step engine in the emulator (`runtime/script.c` is the same engine on the port): every vsync it
   records the (stage, file) and map transitions, applies the held buttons through the pad override, advances the
   steps (`press` with `repeat`/`until`, `wait_stage`/`wait_map`/`wait_mem`/`wait_frames`, `walk`, `reset`,
-  `checkpoint`, `vram`), and writes `result.json`. It reads the game's state through the probes chunk
+  `checkpoint`, `vram`; the port's engine also has `write_mem`, which run.lua has not), and writes `result.json`. It reads the game's state through the probes chunk
   (`PSXSTACK_REPLAY_PROBES`), loaded with `PSXSTACK_REPLAY` (`u8`..`s32` over the emulated RAM) in scope.
 - **`boot_check.lua`** waits for the probes' `booted()` (`PSXSTACK_BOOT_FRAMES`, default 3000) and prints
   `boot check: OK` or `FAIL`.
