@@ -407,8 +407,8 @@ against the PS1 or an emulator) are listed in `psyq/README.md` "Behaviour assume
   - **Widescreen** (`runtime/render_gpu_wide.c`, its header comment; DECISIONS "Widescreen: a wide canvas beside the
     VRAM"): a game mod asks for it (`port_video_widescreen_enable`, then `port_video_widescreen(on)` every vsync, on for
     the scenes whose 3D the game already sends past the display's edges). The target gets a strip of 512 VRAM columns
-    right of the VRAM (1.5 times the memory), where each display buffer has a canvas 16:9 at the display's pixel
-    aspect (320 -> 428 wide); every unit drawn into a buffer is drawn there a second time, translated, with the drawing
+    right of the VRAM (1.5 times the memory), where each display buffer has a canvas at the window's aspect, 4:3
+    to 16:9, at the display's pixel aspect and rounded down to whole columns (320 -> 426 wide at 16:9, 384 at 16:10); every unit drawn into a buffer is drawn there a second time, translated, with the drawing
     area widened where it reaches the buffer's edge and full-screen untextured 2D (clears, fades) stretched to the
     canvas's edges. The VRAM part is unchanged, so the canvas's middle is the 4:3 picture. The present shows the canvas
     at that aspect inside the window (a new window opens 16:9), placed by `video.scaling` (integer: at the canvas's
