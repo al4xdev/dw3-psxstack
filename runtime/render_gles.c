@@ -1179,6 +1179,8 @@ static void gles_event_body(const GpuEvent *ev) {
         gles_upload_rect(0, 0, VRAM_W, VRAM_H);
         gles_draw_add(0, 0, VRAM_W, VRAM_H);
         break;
+    case GPU_EV_MESH:
+        break;
     case GPU_EV_RECT:
         if (gles_off_flat && !ev->textured) {
             gles_ev_count[ev->kind]++; /* DW3_GLES_NOFLAT: bisecting what paints a region */

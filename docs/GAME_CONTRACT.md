@@ -215,7 +215,9 @@ What a game supplies to the replay runners (the first game: `tests/replay/replay
 - **The runtime:** the arena at the PS1's distances from `memory.slots`, the N-slot overlay manager with data reset
   and address tables, the interrupt pump and timing at `video.rate`, the reset, the disc source with the SHA-1 check
   over `discs[]`, the memory cards, settings (schema 1, `--config`), the per-frame log and record, the input script,
-  the window and input over SDL3, the software GPU, the hardware renderer, the SPU and audio, the crash report, the
+  the window and input over SDL3, the software GPU, the hardware renderer (including an optional Z-buffered 3D mesh pass
+  via `port_gpu_mesh_*` in `hooks.h` / `psxstack/port_gpu_mesh.h` interleaved with ordering tables via GP0 `0x1F`
+  markers), the SPU and audio, the crash report, the
   debug channel, save states (`--save-state`, `--load-state`), fibers for a game's own tasks (each on a host stack
   of the runtime's, switched where the game's scheduler says and at the end of a vsync tick a vblank handler asked
   for; held whole by save states).

@@ -146,4 +146,7 @@ void port_fiber_exit(PortFiber *to) __attribute__((noreturn));
 void port_fiber_destroy(PortFiber *f);
 void port_fiber_preempt(PortFiber *to);
 
+/* --- Native GPU Z-buffered 3D mesh pass (psxstack/port_gpu_mesh.h; docs/PORT.md "Rendering"). */
+#include "psxstack/port_gpu_mesh.h"
+
 #endif /* PSXSTACK_HOOKS_H */

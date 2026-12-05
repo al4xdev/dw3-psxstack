@@ -418,6 +418,14 @@ against the PS1 or an emulator) are listed in `psyq/README.md` "Behaviour assume
     map) asks `port_video_widescreen_pad()` for the canvas's columns past each side (0 while the picture is 4:3) and
     draws that far; the extra textures that takes may go in the extended VRAM (`port_video_vram_extend`: rows 512-1023
     hold textures and CLUTs, in the renderer's VRAM copy, not in its target).
+  - **Native 3D mesh pass** (`include/psxstack/port_gpu_mesh.h`, re-exported by `hooks.h`; `shaders/mesh3d.*.hlsl`): an
+    optional hardware-Z-buffered triangle pass for SDL3 GPU builds (`port_gpu_mesh_active()` returns 0 on software and
+    GLES so callers fall back to PS1 geometry). Up to 16 RGBA8 texture ids (`0..15`, updated by
+    `port_gpu_mesh_register_tex`) and 64 concurrent slots (`0..63`, allocated by `port_gpu_mesh_begin_draw` and filled
+    with `port_gpu_mesh_push_tris`) are supported; each slot owns its vertex buffer and stays alive until its 1-word GP0
+    `0x1F` ordering-table marker (`0x1F000000 | (slot_id & 0xFFFFFF)`) is replayed (or aged out after one vsync if
+    never submitted). In widescreen, main and wide passes keep separate depth targets so a wide depth clear never wipes
+    the VRAM-area pass's depth.
   - The software GPU stays the reference and the default; every existing test uses it.
 
 ## Texture replacement
