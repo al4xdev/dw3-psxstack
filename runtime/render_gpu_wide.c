@@ -235,9 +235,11 @@ static void wide_mirror(int x, int y, int w, int h) {
 }
 
 /* Full-screen 2D: an untextured triangle whose vertices all lie on the buffer's left or right edge (at most 8 pixels
- * past it), or an untextured rectangle across its width, is stretched to the canvas's edges. */
+ * past it), with at least one on each, or an untextured rectangle across its width, is stretched to the canvas's
+ * edges. A triangle with every vertex on one edge is no full-screen layer but a sliver drawn there (a stroke of the
+ * first game's battle-menu words, past the buffer's left edge in widescreen): stretched, it left its place. */
 static int wide_full_width(const GpuEvent *ev, const WideSlot *s) {
-    int i, left = s->x, right = s->x + wide.w;
+    int i, left = s->x, right = s->x + wide.w, on_left = 0, on_right = 0;
     if (ev->textured) {
         return 0;
     }
@@ -246,11 +248,15 @@ static int wide_full_width(const GpuEvent *ev, const WideSlot *s) {
     }
     for (i = 0; i < 3; i++) {
         int x = ev->v[i].x;
-        if (!((x <= left && x >= left - 8) || (x >= right && x <= right + 8))) {
+        if (x <= left && x >= left - 8) {
+            on_left = 1;
+        } else if (x >= right && x <= right + 8) {
+            on_right = 1;
+        } else {
             return 0;
         }
     }
-    return 1;
+    return on_left && on_right;
 }
 
 void render_gpu_wide_event(const GpuEvent *ev) {
