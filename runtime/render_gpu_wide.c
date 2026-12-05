@@ -262,6 +262,22 @@ void render_gpu_wide_event(const GpuEvent *ev) {
         return;
     }
     switch (ev->kind) {
+    case GPU_EV_MESH:
+        s = wide_area_slot(ev);
+        if (s == NULL) {
+            return;
+        }
+        dx = s->cx - s->x;
+        dy = s->cy - s->y;
+        t = *ev;
+        t.area_x0 += ev->area_x0 == s->x ? dx - wide.pad : dx;
+        t.area_x1 += ev->area_x1 == s->x + wide.w - 1 ? dx + wide.pad : dx;
+        t.area_y0 += dy;
+        t.area_y1 += dy;
+        t.x += dx;
+        t.y += dy;
+        render_gpu_unit_event(&t, ev->area_x0);
+        break;
     case GPU_EV_TRIANGLE:
     case GPU_EV_RECT:
         s = wide_area_slot(ev);

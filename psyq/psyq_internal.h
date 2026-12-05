@@ -127,7 +127,8 @@ typedef enum {
     GPU_EV_FILL,
     GPU_EV_COPY,
     GPU_EV_LOAD,
-    GPU_EV_POWER_ON
+    GPU_EV_POWER_ON,
+    GPU_EV_MESH
 } GpuEventKind;
 typedef struct {
     GpuEventKind kind;

@@ -2187,6 +2187,18 @@ static void gpu_execute_body(void) {
     default:
         if (code == 0x02) {
             gpu_fill(w);
+        } else if (code == 0x1F && gpu_listener != NULL) {
+            GpuEvent ev;
+            memset(&ev, 0, sizeof(ev));
+            ev.kind = GPU_EV_MESH;
+            ev.w = (int)(w[0] & 0xFFFFFFu);
+            ev.x = g.ofs_x;
+            ev.y = g.ofs_y;
+            ev.area_x0 = g.area_x0;
+            ev.area_y0 = g.area_y0;
+            ev.area_x1 = g.area_x1;
+            ev.area_y1 = g.area_y1;
+            gpu_listener(&ev);
         }
         return;
     }

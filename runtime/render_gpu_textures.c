@@ -675,6 +675,8 @@ void render_gpu_tex_event(const GpuEvent *ev) {
         return;
     }
     switch (ev->kind) {
+    case GPU_EV_MESH:
+        break;
     case GPU_EV_TRIANGLE: {
         const GpuVertex *a = &ev->v[0], *b = &ev->v[1], *c = &ev->v[2];
         if (t.dump && render_gpu_tex_unit_key(ev, &k, range)) {

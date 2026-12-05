@@ -56,9 +56,14 @@
 #include "render_gpu_textures.h"
 
 #include "render_gpu_shaders.h"
+#include "psxstack/port_gpu_mesh.h"
 #include "overlay_frag_spv.h"
+#include "mesh3d_vert_spv.h"
+#include "mesh3d_frag_spv.h"
 #ifdef _WIN32
 #include "overlay_frag_dxil.h"
+#include "mesh3d_vert_dxil.h"
+#include "mesh3d_frag_dxil.h"
 #endif
 
 extern int port_touch_draw_rgba(u32 *rgba, int w, int h, const int game_rect[4]);
@@ -105,7 +110,7 @@ typedef struct {
 } RasterUnit;
 
 /* An entry of the frame's list, in stream order. */
-enum { REC_DRAW, REC_UPLOAD, REC_BACKGROUND };
+enum { REC_DRAW, REC_UPLOAD, REC_BACKGROUND, REC_MESH };
 typedef struct {
     int kind;
     int x, y, w, h;   /* the upload's or the background copy's rectangle; the draw's scissor */
@@ -115,7 +120,18 @@ typedef struct {
     RasterUnit unit;
     SDL_GPUTexture *replacement; /* F_REPLACED: the texture, sampled linearly or nearest */
     int linear;
+    int mesh_slot;
+    int mesh_ofs_x, mesh_ofs_y;
 } Record;
+
+#define GPU_MESH_MAX_TEX 16
+#define GPU_MESH_MAX_SLOTS 64
+typedef struct {
+    int tex_id;
+    int clear_depth;
+    int first_vert;
+    int vert_count;
+} GpuMeshSlot;
 
 static struct {
     SDL_GPUDevice *device;
@@ -164,6 +180,19 @@ static struct {
     u8 dirty[TILES_Y][TILES_X];            /* drawn into since the tile's last background copy */
     SDL_GPUFence *inflight[RENDER_INFLIGHT]; /* the last frames' fences: at most RENDER_INFLIGHT frames queued */
     unsigned frame;
+
+    /* Native 3D Z-buffered mesh overlay (port_gpu_mesh.h). */
+    SDL_GPUShader *mesh_vert, *mesh_frag;
+    SDL_GPUGraphicsPipeline *pipe_mesh3d;
+    SDL_GPUTexture *depth_target;
+    SDL_GPUTexture *mesh_tex[GPU_MESH_MAX_TEX];
+    SDL_GPUBuffer *mesh_vbuf;
+    SDL_GPUTransferBuffer *mesh_vbuf_upload;
+    size_t mesh_vbuf_cap;
+    PortGpuMeshVert *mesh_cpu_verts;
+    size_t mesh_nverts, mesh_capverts;
+    GpuMeshSlot mesh_slots[GPU_MESH_MAX_SLOTS];
+    int mesh_nslots;
 } r;
 
 /* ---- Recording ---- */
@@ -756,6 +785,27 @@ static void raster_copy(const GpuEvent *ev) {
     }
 }
 
+static void raster_mesh(const GpuEvent *ev) {
+    Record *e;
+    int x0 = ev->area_x0, y0 = ev->area_y0, x1 = ev->area_x1 + 1, y1 = ev->area_y1 + 1;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > r.cols) x1 = r.cols;
+    if (y1 > VRAM_H) y1 = VRAM_H;
+    if (x1 <= x0 || y1 <= y0) {
+        return;
+    }
+    e = rec_add(REC_MESH);
+    e->x = x0;
+    e->y = y0;
+    e->w = x1 - x0;
+    e->h = y1 - y0;
+    e->mesh_slot = ev->w;
+    e->mesh_ofs_x = ev->x;
+    e->mesh_ofs_y = ev->y;
+    mark_dirty(x0, y0, x1 - x0, y1 - y0);
+}
+
 static void raster_event(const GpuEvent *ev) {
     if (r.cols > VRAM_W) {
         render_gpu_wide_before(ev); /* a display buffer gets its wide canvas (render_gpu_wide.c) */
@@ -783,6 +833,9 @@ static void raster_event(const GpuEvent *ev) {
         memset(r.uploaded, 0xFF, sizeof(r.uploaded));
         raster_load(0, 0, VRAM_W, VRAM_H, 0);
         break;
+    case GPU_EV_MESH:
+        raster_mesh(ev);
+        break;
     }
     if (r.cols > VRAM_W) {
         render_gpu_wide_event(ev); /* its copy in the wide canvas (render_gpu_wide.c), when a display buffer has one */
@@ -805,6 +858,9 @@ void render_gpu_unit_event(const GpuEvent *ev, int pair_x0) {
         break;
     case GPU_EV_SEGMENT:
         raster_segment(ev);
+        break;
+    case GPU_EV_MESH:
+        raster_mesh(ev);
         break;
     default:
         break;
@@ -865,12 +921,23 @@ static void render_release(void) {
     }
     if (r.device != NULL) {
         SDL_GPUTexture *textures[] = { r.target, r.image, r.overlay_tex, r.vram_target, r.background, r.mirror,
-                                       r.no_replacement };
-        SDL_GPUTransferBuffer *buffers[] = { r.download, r.upload, r.overlay_upload, r.staging_buf, r.vram_download };
+                                       r.no_replacement, r.depth_target };
+        SDL_GPUTransferBuffer *buffers[] = { r.download, r.upload, r.overlay_upload, r.staging_buf, r.vram_download,
+                                             r.mesh_vbuf_upload };
         SDL_GPUGraphicsPipeline *pipes[] = { r.pipe_off, r.pipe_swap, r.pipe_vram_off, r.pipe_vram_swap,
-                                             r.pipe_overlay_off, r.pipe_overlay_swap, r.pipe_raster };
-        SDL_GPUShader *shaders[] = { r.frag, r.vert, r.frag_vram, r.overlay_frag, r.raster_vert, r.raster_frag };
+                                             r.pipe_overlay_off, r.pipe_overlay_swap, r.pipe_raster, r.pipe_mesh3d };
+        SDL_GPUShader *shaders[] = { r.frag, r.vert, r.frag_vram, r.overlay_frag, r.raster_vert, r.raster_frag,
+                                     r.mesh_vert, r.mesh_frag };
         size_t i;
+        for (i = 0; i < GPU_MESH_MAX_TEX; i++) {
+            if (r.mesh_tex[i] != NULL) {
+                SDL_ReleaseGPUTexture(r.device, r.mesh_tex[i]);
+            }
+        }
+        if (r.mesh_vbuf != NULL) {
+            SDL_ReleaseGPUBuffer(r.device, r.mesh_vbuf);
+        }
+        free(r.mesh_cpu_verts);
         for (i = 0; i < SDL_arraysize(textures); i++) {
             if (textures[i] != NULL) {
                 SDL_ReleaseGPUTexture(r.device, textures[i]);
@@ -1197,6 +1264,40 @@ static void raster_run(SDL_GPUCommandBuffer *cb) {
         memcpy(map, r.staging, r.nstaging);
         SDL_UnmapGPUTransferBuffer(r.device, r.staging_buf);
     }
+    if (r.mesh_nverts > 0) {
+        size_t vbytes = r.mesh_nverts * sizeof(PortGpuMeshVert);
+        void *map;
+        SDL_GPUTransferBufferLocation tloc;
+        SDL_GPUBufferRegion dreg;
+        if (r.mesh_vbuf_cap < vbytes) {
+            size_t cap = vbytes < 65536 ? 65536 : vbytes * 2;
+            SDL_GPUBufferCreateInfo bi;
+            if (r.mesh_vbuf != NULL) SDL_ReleaseGPUBuffer(r.device, r.mesh_vbuf);
+            if (r.mesh_vbuf_upload != NULL) SDL_ReleaseGPUTransferBuffer(r.device, r.mesh_vbuf_upload);
+            memset(&bi, 0, sizeof(bi));
+            bi.usage = SDL_GPU_BUFFERUSAGE_VERTEX;
+            bi.size = (Uint32)cap;
+            r.mesh_vbuf = SDL_CreateGPUBuffer(r.device, &bi);
+            r.mesh_vbuf_upload = render_buffer(SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, (Uint32)cap);
+            r.mesh_vbuf_cap = (r.mesh_vbuf != NULL && r.mesh_vbuf_upload != NULL) ? cap : 0;
+        }
+        if (r.mesh_vbuf_cap >= vbytes) {
+            map = SDL_MapGPUTransferBuffer(r.device, r.mesh_vbuf_upload, true);
+            if (map != NULL) {
+                memcpy(map, r.mesh_cpu_verts, vbytes);
+                SDL_UnmapGPUTransferBuffer(r.device, r.mesh_vbuf_upload);
+                copy = SDL_BeginGPUCopyPass(cb);
+                memset(&tloc, 0, sizeof(tloc));
+                tloc.transfer_buffer = r.mesh_vbuf_upload;
+                memset(&dreg, 0, sizeof(dreg));
+                dreg.buffer = r.mesh_vbuf;
+                dreg.size = (Uint32)vbytes;
+                SDL_UploadToGPUBuffer(copy, &tloc, &dreg, true);
+                SDL_EndGPUCopyPass(copy);
+                copy = NULL;
+            }
+        }
+    }
     for (i = 0; i < r.nrecs; i++) {
         const Record *e = &r.recs[i];
         if (e->kind == REC_DRAW) {
@@ -1239,6 +1340,61 @@ static void raster_run(SDL_GPUCommandBuffer *cb) {
             SDL_PushGPUVertexUniformData(cb, 0, &e->geometry, sizeof(e->geometry));
             SDL_PushGPUFragmentUniformData(cb, 0, &e->unit, sizeof(e->unit));
             SDL_DrawGPUPrimitives(pass, (Uint32)e->vertices, 1, 0, 0);
+            continue;
+        }
+        if (e->kind == REC_MESH) {
+            int sid = e->mesh_slot;
+            if (copy != NULL) {
+                SDL_EndGPUCopyPass(copy);
+                copy = NULL;
+            }
+            if (pass != NULL) {
+                SDL_EndGPURenderPass(pass);
+                pass = NULL;
+            }
+            if (sid >= 0 && sid < r.mesh_nslots && r.pipe_mesh3d != NULL && r.depth_target != NULL && r.mesh_vbuf != NULL) {
+                const GpuMeshSlot *ms = &r.mesh_slots[sid];
+                if (ms->vert_count > 0 && ms->tex_id >= 0 && ms->tex_id < GPU_MESH_MAX_TEX && r.mesh_tex[ms->tex_id] != NULL) {
+                    SDL_GPUColorTargetInfo ct;
+                    SDL_GPUDepthStencilTargetInfo dt;
+                    SDL_GPUTextureSamplerBinding tb;
+                    SDL_GPUBufferBinding vb;
+                    SDL_Rect scissor;
+                    float ubuf[4];
+                    SDL_GPURenderPass *mpass;
+                    memset(&ct, 0, sizeof(ct));
+                    ct.texture = r.vram_target;
+                    ct.load_op = SDL_GPU_LOADOP_LOAD;
+                    ct.store_op = SDL_GPU_STOREOP_STORE;
+                    memset(&dt, 0, sizeof(dt));
+                    dt.texture = r.depth_target;
+                    dt.clear_depth = 1.0f;
+                    dt.load_op = ms->clear_depth ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
+                    dt.store_op = SDL_GPU_STOREOP_STORE;
+                    dt.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
+                    dt.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
+                    mpass = SDL_BeginGPURenderPass(cb, &ct, 1, &dt);
+                    SDL_BindGPUGraphicsPipeline(mpass, r.pipe_mesh3d);
+                    tb.texture = r.mesh_tex[ms->tex_id];
+                    tb.sampler = r.sampler_linear;
+                    SDL_BindGPUFragmentSamplers(mpass, 0, &tb, 1);
+                    vb.buffer = r.mesh_vbuf;
+                    vb.offset = 0;
+                    SDL_BindGPUVertexBuffers(mpass, 0, &vb, 1);
+                    scissor.x = e->x * r.scale;
+                    scissor.y = e->y * r.scale;
+                    scissor.w = e->w * r.scale;
+                    scissor.h = e->h * r.scale;
+                    SDL_SetGPUScissor(mpass, &scissor);
+                    ubuf[0] = (float)r.cols;
+                    ubuf[1] = (float)VRAM_H;
+                    ubuf[2] = (float)e->mesh_ofs_x;
+                    ubuf[3] = (float)e->mesh_ofs_y;
+                    SDL_PushGPUVertexUniformData(cb, 0, ubuf, sizeof(ubuf));
+                    SDL_DrawGPUPrimitives(mpass, (Uint32)ms->vert_count, 1, (Uint32)ms->first_vert, 0);
+                    SDL_EndGPURenderPass(mpass);
+                }
+            }
             continue;
         }
         if (pass != NULL) {
@@ -1284,6 +1440,8 @@ static void raster_run(SDL_GPUCommandBuffer *cb) {
     }
     r.nrecs = 0;
     r.nstaging = 0;
+    r.mesh_nverts = 0;
+    r.mesh_nslots = 0;
 }
 
 void render_gpu_frame(void) {
@@ -1718,4 +1876,148 @@ void render_gpu_close(void) {
     }
     render_release();
 }
+
+static int gpu_mesh_ensure_pipeline(void) {
+    SDL_GPUGraphicsPipelineCreateInfo ci;
+    SDL_GPUColorTargetDescription ctd;
+    SDL_GPUVertexBufferDescription vbd;
+    SDL_GPUVertexAttribute attrs[3];
+    if (r.pipe_mesh3d != NULL && r.depth_target != NULL) {
+        return 1;
+    }
+    if (!r.raster || r.device == NULL) {
+        return 0;
+    }
+    if (r.depth_target == NULL) {
+        int w = r.cols * r.scale, h = VRAM_H * r.scale;
+        r.depth_target = render_texture(SDL_GPU_TEXTUREFORMAT_D32_FLOAT, w, h, SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET);
+        if (r.depth_target == NULL) {
+            return 0;
+        }
+    }
+    if (r.mesh_vert == NULL) {
+        r.mesh_vert = render_shader(RENDER_SHADER(mesh3d_vert), SDL_GPU_SHADERSTAGE_VERTEX, 0, 1);
+        r.mesh_frag = render_shader(RENDER_SHADER(mesh3d_frag), SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0);
+    }
+    if (r.mesh_vert == NULL || r.mesh_frag == NULL) {
+        return 0;
+    }
+    memset(&ci, 0, sizeof(ci));
+    memset(&ctd, 0, sizeof(ctd));
+    memset(&vbd, 0, sizeof(vbd));
+    memset(attrs, 0, sizeof(attrs));
+    ctd.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+    vbd.slot = 0;
+    vbd.pitch = sizeof(PortGpuMeshVert);
+    vbd.input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX;
+    attrs[0].location = 0; attrs[0].buffer_slot = 0; attrs[0].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3; attrs[0].offset = 0;
+    attrs[1].location = 1; attrs[1].buffer_slot = 0; attrs[1].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2; attrs[1].offset = 12;
+    attrs[2].location = 2; attrs[2].buffer_slot = 0; attrs[2].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3; attrs[2].offset = 20;
+    ci.vertex_shader = r.mesh_vert;
+    ci.fragment_shader = r.mesh_frag;
+    ci.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+    ci.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+    ci.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+    ci.depth_stencil_state.enable_depth_test = true;
+    ci.depth_stencil_state.enable_depth_write = true;
+    ci.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_LESS;
+    ci.vertex_input_state.vertex_buffer_descriptions = &vbd;
+    ci.vertex_input_state.num_vertex_buffers = 1;
+    ci.vertex_input_state.vertex_attributes = attrs;
+    ci.vertex_input_state.num_vertex_attributes = 3;
+    ci.target_info.color_target_descriptions = &ctd;
+    ci.target_info.num_color_targets = 1;
+    ci.target_info.has_depth_stencil_target = true;
+    ci.target_info.depth_stencil_format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
+    r.pipe_mesh3d = SDL_CreateGPUGraphicsPipeline(r.device, &ci);
+    return r.pipe_mesh3d != NULL;
+}
+
+int port_gpu_mesh_active(void) {
+    return r.raster && gpu_mesh_ensure_pipeline();
+}
+
+int port_gpu_mesh_register_tex(int tex_id, int w, int h, const uint8_t *rgba) {
+    SDL_GPUTransferBuffer *tb;
+    SDL_GPUCommandBuffer *cb;
+    SDL_GPUCopyPass *cp;
+    SDL_GPUTextureTransferInfo src;
+    SDL_GPUTextureRegion dst;
+    void *map;
+    if (!r.raster || r.device == NULL || tex_id < 0 || tex_id >= GPU_MESH_MAX_TEX || w <= 0 || h <= 0 || rgba == NULL) {
+        return 0;
+    }
+    if (r.mesh_tex[tex_id] != NULL) {
+        return 1;
+    }
+    r.mesh_tex[tex_id] = render_texture(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, w, h, SDL_GPU_TEXTUREUSAGE_SAMPLER);
+    if (r.mesh_tex[tex_id] == NULL) {
+        return 0;
+    }
+    tb = render_buffer(SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, (Uint32)(w * h * 4));
+    if (tb == NULL) {
+        SDL_ReleaseGPUTexture(r.device, r.mesh_tex[tex_id]);
+        r.mesh_tex[tex_id] = NULL;
+        return 0;
+    }
+    map = SDL_MapGPUTransferBuffer(r.device, tb, false);
+    memcpy(map, rgba, (size_t)w * (size_t)h * 4);
+    SDL_UnmapGPUTransferBuffer(r.device, tb);
+    cb = SDL_AcquireGPUCommandBuffer(r.device);
+    cp = SDL_BeginGPUCopyPass(cb);
+    memset(&src, 0, sizeof(src));
+    src.transfer_buffer = tb;
+    src.pixels_per_row = (Uint32)w;
+    src.rows_per_layer = (Uint32)h;
+    memset(&dst, 0, sizeof(dst));
+    dst.texture = r.mesh_tex[tex_id];
+    dst.w = (Uint32)w;
+    dst.h = (Uint32)h;
+    dst.d = 1;
+    SDL_UploadToGPUTexture(cp, &src, &dst, false);
+    SDL_EndGPUCopyPass(cp);
+    SDL_SubmitGPUCommandBuffer(cb);
+    SDL_ReleaseGPUTransferBuffer(r.device, tb);
+    return 1;
+}
+
+int port_gpu_mesh_begin_draw(int tex_id, int clear_depth) {
+    int sid;
+    if (!port_gpu_mesh_active() || r.mesh_nslots >= GPU_MESH_MAX_SLOTS) {
+        return -1;
+    }
+    sid = r.mesh_nslots++;
+    r.mesh_slots[sid].tex_id = tex_id;
+    r.mesh_slots[sid].clear_depth = clear_depth;
+    r.mesh_slots[sid].first_vert = (int)r.mesh_nverts;
+    r.mesh_slots[sid].vert_count = 0;
+    return sid;
+}
+
+void port_gpu_mesh_push_tris(int slot_id, const PortGpuMeshVert *verts, int vert_count) {
+    size_t need;
+    if (slot_id < 0 || slot_id >= r.mesh_nslots || verts == NULL || vert_count <= 0) {
+        return;
+    }
+    need = r.mesh_nverts + (size_t)vert_count;
+    if (need > r.mesh_capverts) {
+        size_t cap = r.mesh_capverts ? r.mesh_capverts * 2 : 16384;
+        while (cap < need) cap *= 2;
+        PortGpuMeshVert *nv = realloc(r.mesh_cpu_verts, cap * sizeof(*nv));
+        if (nv == NULL) {
+            return;
+        }
+        r.mesh_cpu_verts = nv;
+        r.mesh_capverts = cap;
+    }
+    memcpy(r.mesh_cpu_verts + r.mesh_nverts, verts, (size_t)vert_count * sizeof(*verts));
+    r.mesh_nverts += (size_t)vert_count;
+    r.mesh_slots[slot_id].vert_count += vert_count;
+}
+#else
+#include "psxstack/port_gpu_mesh.h"
+int port_gpu_mesh_active(void) { return 0; }
+int port_gpu_mesh_register_tex(int tex_id, int w, int h, const uint8_t *rgba) { (void)tex_id; (void)w; (void)h; (void)rgba; return 0; }
+int port_gpu_mesh_begin_draw(int tex_id, int clear_depth) { (void)tex_id; (void)clear_depth; return -1; }
+void port_gpu_mesh_push_tris(int slot_id, const PortGpuMeshVert *verts, int vert_count) { (void)slot_id; (void)verts; (void)vert_count; }
 #endif
