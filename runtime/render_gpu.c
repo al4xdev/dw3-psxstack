@@ -269,7 +269,7 @@ static void sync_vram(int x0, int y0, int w, int h) {
     const u32 *stamps = gpu_block_stamps();
     const u16 *vram = gpu_vram_pixels();
     unsigned need = 0;
-    int j, rows = gpu_vram_rows();
+    int j, rows = gpu_vram_rows(), first, last;
     Record *run = NULL;
     u32 now;
 
@@ -289,11 +289,16 @@ static void sync_vram(int x0, int y0, int w, int h) {
         }
         need |= 1u << (((x0 + w - 1) & 1023) >> 6);
     }
+    /* Only the blocks from the first needed to the last are looked at: a texture page is one or two of the 16, and this
+     * runs for every textured unit over every row of its page. */
+    first = __builtin_ctz(need);
+    last = 31 - __builtin_clz(need);
     now = gpu_stamp_bump(); /* the blocks' stamps are at most `now`; later writes carry newer ones */
     for (j = 0; j < (h < rows ? h : rows); j++) {
         int y = (y0 + j) & (rows - 1), b, lo = -1, hi = -1;
-        for (b = 0; b < BLOCKS; b++) {
-            if ((need >> b & 1) && (r.uploaded[y][b] == STAMP_NONE || stamps[y * BLOCKS + b] > r.uploaded[y][b])) {
+        const u32 *row_stamps = stamps + y * BLOCKS;
+        for (b = first; b <= last; b++) {
+            if ((need >> b & 1) && (r.uploaded[y][b] == STAMP_NONE || row_stamps[b] > r.uploaded[y][b])) {
                 lo = lo < 0 ? b : lo;
                 hi = b;
             }
