@@ -5,23 +5,39 @@
 // edge on a whole VRAM coordinate falls on a block boundary, as a rectangle's do;
 // mode.x 1: a rectangle, two triangles over [rect.x, rect.z) x [rect.y, rect.w) (whole VRAM pixels: N x N blocks).
 // target: the target's size in its own pixels, the internal scale, the triangle's shift in target pixels (0.5).
-cbuffer Geometry : register(b0, space1) {
+// A run of up to RUN_MAX units (render_gpu.c RUN_MAX) shares one draw: instance i is the run's unit i, its geometry
+// geometry[i], handed to the pixel shader as `unit`. Every instance has 6 vertices: a triangle's last three repeat its
+// first vertex, an empty triangle.
+#define RUN_MAX 11
+struct Geometry {
     float4 v01;
     float4 v2;
     float4 rect;
     float4 target; // xy: the target's size in pixels, z: the internal scale, w: the triangle's shift (0.5 pixel)
     int4 mode;
 };
+cbuffer Run : register(b0, space1) {
+    Geometry geometry[RUN_MAX];
+};
 
 static const uint corner[6] = { 0, 1, 2, 2, 1, 3 };
 
-float4 main(uint id : SV_VertexID) : SV_Position {
+struct Out {
+    float4 pos : SV_Position;
+    nointerpolation uint unit : TEXCOORD0;
+};
+
+Out main(uint id : SV_VertexID, uint instance : SV_InstanceID) {
+    Geometry g = geometry[instance];
+    Out o;
     float2 p;
-    if (mode.x == 0) {
-        p = (id == 0 ? v01.xy : id == 1 ? v01.zw : v2.xy) * target.z + target.w;
+    if (g.mode.x == 0) {
+        p = (id == 1 ? g.v01.zw : id == 2 ? g.v2.xy : g.v01.xy) * g.target.z + g.target.w;
     } else {
         uint c = corner[id];
-        p = float2((c & 1) ? rect.z : rect.x, (c & 2) ? rect.w : rect.y) * target.z;
+        p = float2((c & 1) ? g.rect.z : g.rect.x, (c & 2) ? g.rect.w : g.rect.y) * g.target.z;
     }
-    return float4(p.x / target.x * 2.0 - 1.0, 1.0 - p.y / target.y * 2.0, 0.0, 1.0);
+    o.pos = float4(p.x / g.target.x * 2.0 - 1.0, 1.0 - p.y / g.target.y * 2.0, 0.0, 1.0);
+    o.unit = instance;
+    return o;
 }

@@ -125,7 +125,14 @@ typedef struct {
     int linear;
     int mesh_slot;
     int mesh_ofs_x, mesh_ofs_y;
+    int done; /* a draw already sent with an earlier run (raster_run) */
 } Record;
+
+/* A run: up to RUN_MAX draws sent as one instanced draw, their geometries and units pushed together (one uniform
+ * section, 4 KiB in SDL_GPU: 11 units of 352 bytes). The shaders' RUN_MAX is the same. */
+#define RUN_MAX 11
+/* How far past a run's first draw raster_run looks for more of it. */
+#define RUN_SCAN 64
 
 #define GPU_MESH_MAX_TEX 16
 #define GPU_MESH_MAX_SLOTS 64
@@ -195,7 +202,7 @@ static struct {
     /* "heavy" logs: a line a second of what the frames cost (render_gpu_stat) */
     struct {
         long long sec0;
-        unsigned frames, presents, null_swaps, passes, mesh_passes, copy_passes, uploads, copies;
+        unsigned frames, presents, null_swaps, passes, mesh_passes, copy_passes, uploads, copies, draws, runs;
         long long fence_ns, acquire_ns, run_ns;
         unsigned bg[5]; /* background copies by what asked: a semi draw, a mask-tested draw, a transfer, a VRAM copy,
                            a mirror */
@@ -1490,6 +1497,13 @@ static void raster_run(SDL_GPUCommandBuffer *cb) {
         const Record *e = &r.recs[i];
         if (e->kind == REC_DRAW) {
             SDL_Rect scissor;
+            static RasterGeometry run_geometry[RUN_MAX];
+            static RasterUnit run_unit[RUN_MAX];
+            size_t j;
+            int n = 0;
+            if (e->done) {
+                continue;
+            }
             if (copy != NULL) {
                 SDL_EndGPUCopyPass(copy);
                 copy = NULL;
@@ -1544,9 +1558,38 @@ static void raster_run(SDL_GPUCommandBuffer *cb) {
             scissor.w = e->w * r.scale;
             scissor.h = e->h * r.scale;
             SDL_SetGPUScissor(pass, &scissor);
-            SDL_PushGPUVertexUniformData(cb, 0, &e->geometry, sizeof(e->geometry));
-            SDL_PushGPUFragmentUniformData(cb, 0, &e->unit, sizeof(e->unit));
-            SDL_DrawGPUPrimitives(pass, (Uint32)e->vertices, 1, 0, 0);
+            /* The run: e, then the draws after it in the same pipeline, under the same scissor, with no replacement
+             * or the one bound. A draw whose scissor is disjoint from e's is passed over and keeps its place among
+             * the draws left (it writes none of the run's pixels, so the two orders draw the same picture: a
+             * widescreen scene draws each primitive into the 4:3 screen and then into the wide canvas); any other
+             * draw, or anything else in the list, ends the run. */
+            run_geometry[n] = e->geometry;
+            run_unit[n++] = e->unit;
+            for (j = i + 1; j < r.nrecs && j <= i + RUN_SCAN && n < RUN_MAX; j++) {
+                Record *f = &r.recs[j];
+                if (f->kind != REC_DRAW) {
+                    break;
+                }
+                if (f->done) {
+                    continue;
+                }
+                if (f->x == e->x && f->y == e->y && f->w == e->w && f->h == e->h && f->pipe == e->pipe &&
+                    (f->replacement == NULL || (f->replacement == bound && f->linear == bound_linear))) {
+                    run_geometry[n] = f->geometry;
+                    run_unit[n++] = f->unit;
+                    f->done = 1;
+                    continue;
+                }
+                if (f->x + f->w <= e->x || e->x + e->w <= f->x || f->y + f->h <= e->y || e->y + e->h <= f->y) {
+                    continue;
+                }
+                break;
+            }
+            SDL_PushGPUVertexUniformData(cb, 0, run_geometry, (Uint32)(n * sizeof(RasterGeometry)));
+            SDL_PushGPUFragmentUniformData(cb, 0, run_unit, (Uint32)(n * sizeof(RasterUnit)));
+            SDL_DrawGPUPrimitives(pass, 6, (Uint32)n, 0, 0);
+            r.st.draws += (unsigned)n;
+            r.st.runs++;
             continue;
         }
         if (e->kind == REC_MESH) {
@@ -1697,10 +1740,12 @@ static void render_gpu_stat(void) {
     }
     if (port_log_verbose()) {
         unsigned f = r.st.frames ? r.st.frames : 1;
-        port_log("renderer: gpu: 1 s: %u frames, %u presents (%u without an image); a frame: %.1f passes, %.1f mesh "
+        port_log("renderer: gpu: 1 s: %u frames, %u presents (%u without an image); a frame: %.1f draws in %.1f runs, "
+                 "%.1f passes, %.1f mesh "
                  "passes, %.1f copy passes, %.1f uploads, %.1f copies; run %.2f ms, fence wait %.2f ms, acquire "
                  "%.2f ms; copies: semi %.1f, mask %.1f, transfer %.1f, vram copy %.1f, mirror %.1f",
-                 r.st.frames, r.st.presents, r.st.null_swaps, (double)r.st.passes / f, (double)r.st.mesh_passes / f,
+                 r.st.frames, r.st.presents, r.st.null_swaps, (double)r.st.draws / f, (double)r.st.runs / f,
+                 (double)r.st.passes / f, (double)r.st.mesh_passes / f,
                  (double)r.st.copy_passes / f, (double)r.st.uploads / f, (double)r.st.copies / f,
                  r.st.run_ns / 1e6 / f, r.st.fence_ns / 1e6 / f, r.st.acquire_ns / 1e6 / f,
                  (double)r.st.bg[0] / f, (double)r.st.bg[1] / f, (double)r.st.bg[2] / f, (double)r.st.bg[3] / f,

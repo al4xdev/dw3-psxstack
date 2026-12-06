@@ -19,7 +19,7 @@ Texture2D<float4> background : register(t1, space2);
 #endif
 COMBINED_IMAGE_SAMPLER Texture2D<float4> replacement : register(t2, space2);
 COMBINED_IMAGE_SAMPLER SamplerState replacement_sampler : register(s2, space2);
-cbuffer Unit : register(b0, space3) {
+struct Unit {
     int4 kind; // x: the operation (OP_*), y: flags (F_*), z: the blend mode (0..3), w: the texture depth (0, 1..3)
     int4 a;    // triangle: a.x, a.y, a.u, a.v; rectangle: x0, y0, u0, v0; fill: the colour (x)
     int4 col;  // r, g, b, den (a triangle's doubled-area determinant, made positive)
@@ -38,6 +38,30 @@ cbuffer Unit : register(b0, space3) {
                   // (value at the origin, d/dx, d/dy, unused): render_gpu_subpixel.c
     int4 rep;  // F_REPLACED: the replacement's rectangle in the texture page (u0, v0, w, h in texels)
 };
+// The run's units (raster.vert.hlsl); `unit` is this pixel's. Each field is read from the constant buffer where it
+// is used: a copy of the whole unit per pixel (into private memory, for the planes' array) costs an Adreno its
+// fragment rate, and so does a storage buffer in place of the constant one.
+#define RUN_MAX 11
+cbuffer Run : register(b0, space3) {
+    Unit units[RUN_MAX];
+};
+static uint unit_index;
+#define kind (units[unit_index].kind)
+#define ua (units[unit_index].a) // not `a`: the colours' .a would become it
+#define col (units[unit_index].col)
+#define nrg (units[unit_index].nrg)
+#define nbu (units[unit_index].nbu)
+#define nva (units[unit_index].nva)
+#define tex (units[unit_index].tex)
+#define win (units[unit_index].win)
+#define s01 (units[unit_index].s01)
+#define s2 (units[unit_index].s2)
+#define res (units[unit_index].res)
+#define uvr (units[unit_index].uvr)
+#define cmin (units[unit_index].cmin)
+#define cmax (units[unit_index].cmax)
+#define sp (units[unit_index].sp)
+#define rep (units[unit_index].rep)
 
 #define OP_TRIANGLE 0
 #define OP_RECT 1
@@ -78,7 +102,7 @@ int ceildiv(int n, int d) {
 static int2 rel_i, rel_r;
 
 void relative(int2 P, int N) {
-    int2 X = 2 * P + 1 - N - 2 * N * a.xy;
+    int2 X = 2 * P + 1 - N - 2 * N * ua.xy;
     rel_i = int2(floordiv(X.x, 2 * N), floordiv(X.y, 2 * N));
     rel_r = X - 2 * N * rel_i;
 }
@@ -130,19 +154,19 @@ float4 replaced(int2 P, int N) {
     if (kind.x == OP_TRIANGLE) {
         relative(P, N);
         if (N == 1) {
-            uv = float2(attr(a.z, nbu.z, nbu.w, 1), attr(a.w, nva.x, nva.y, 1));
+            uv = float2(attr(ua.z, nbu.z, nbu.w, 1), attr(ua.w, nva.x, nva.y, 1));
         } else if (kind.y & F_PRECISE) {
             float2 s = (float2(P) + 0.5) / float(N) - 0.5 - sp[0].xy;
             float q = sp[1].x + sp[1].y * s.x + sp[1].z * s.y;
             uv = float2(sp[2].x + sp[2].y * s.x + sp[2].z * s.y, sp[3].x + sp[3].y * s.x + sp[3].z * s.y) / q;
             uv = clamp(uv, float2(uvr.xz), float2(uvr.yw));
         } else {
-            float2 d = (float2(P) + 0.5) / N - 0.5 - float2(a.xy);
-            uv = float2(a.zw) + float2(dot(d, float2(nbu.zw)), dot(d, float2(nva.xy))) / col.w;
+            float2 d = (float2(P) + 0.5) / N - 0.5 - float2(ua.xy);
+            uv = float2(ua.zw) + float2(dot(d, float2(nbu.zw)), dot(d, float2(nva.xy))) / col.w;
             uv = clamp(uv, float2(uvr.xz), float2(uvr.yw));
         }
     } else {
-        uv = float2(a.zw) + (float2(P) + 0.5) / N - 0.5 - float2(a.xy);
+        uv = float2(ua.zw) + (float2(P) + 0.5) / N - 0.5 - float2(ua.xy);
     }
     return replacement.Sample(replacement_sampler, (uv - float2(rep.xy) + 0.5) / float2(rep.zw));
 }
@@ -171,7 +195,8 @@ int blend(int abr, int b, int f, int hi) {
     return clamp(v, 0, hi);
 }
 
-float4 main(float4 pos : SV_Position) : SV_Target0 {
+float4 main(float4 pos : SV_Position, nointerpolation uint unit : TEXCOORD0) : SV_Target0 {
+    unit_index = unit;
     int N = res.x;
     int2 P = int2(pos.xy);
     int2 p = P / N; // the VRAM pixel
@@ -192,7 +217,7 @@ float4 main(float4 pos : SV_Position) : SV_Target0 {
         discard;
     }
     if (op == OP_FILL) {
-        return out16(uint(a.x));
+        return out16(uint(ua.x));
     }
     if (op == OP_COPY) {
         read_background(int2((P.x + s2.z * N) % res.y, (P.y + s2.w * N) % res.z));
@@ -221,8 +246,8 @@ float4 main(float4 pos : SV_Position) : SV_Target0 {
     } else if (op == OP_TRIANGLE) {
         relative(P, N);
         if (kind.w != 0) {
-            u = attr(a.z, nbu.z, nbu.w, N);
-            v = attr(a.w, nva.x, nva.y, N);
+            u = attr(ua.z, nbu.z, nbu.w, N);
+            v = attr(ua.w, nva.x, nva.y, N);
             if (hires) {
                 // A sample point near an edge may lie outside the triangle (at scale 1 never: gpu.c's values stay in
                 // the vertices' range): kept in range, no texel from beside the primitive's own.
@@ -243,13 +268,13 @@ float4 main(float4 pos : SV_Position) : SV_Target0 {
         }
     } else if (op == OP_SEGMENT) {
         // Exact integer stepping of psyq/gpu.c's gpu_segment_walk: one draw per segment instead of one per pixel.
-        int major = a.z, minor = a.w;
-        int i = nrg.y != 0 ? (p.x - a.x) : (p.y - a.y);
+        int major = ua.z, minor = ua.w;
+        int i = nrg.y != 0 ? (p.x - ua.x) : (p.y - ua.y);
         if (i < 0 || i > major) {
             discard;
         }
         int off = major == 0 ? 0 : (minor * i + nrg.x) / major;
-        int expected = nrg.y != 0 ? (a.y + nrg.w * off) : (a.x + nrg.z * off);
+        int expected = nrg.y != 0 ? (ua.y + nrg.w * off) : (ua.x + nrg.z * off);
         int actual = nrg.y != 0 ? p.y : p.x;
         if (actual != expected) {
             discard;
@@ -258,8 +283,8 @@ float4 main(float4 pos : SV_Position) : SV_Target0 {
             c = col.rgb + int3(floordiv(nbu.r * i, major), floordiv(nbu.g * i, major), floordiv(nbu.b * i, major));
         }
     } else {
-        u = a.z + (p.x - a.x);
-        v = a.w + (p.y - a.y);
+        u = ua.z + (p.x - ua.x);
+        v = ua.w + (p.y - ua.y);
     }
 
     bool semi = (flags & F_SEMI) != 0;
