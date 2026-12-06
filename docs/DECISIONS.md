@@ -223,3 +223,14 @@ scale 1 a blended pixel is within one 5-bit step of the software VRAM (the targe
 a dithered unit dithers before the blend). The copy path stays behind `<PREFIX>_BLEND=shader`, and scale 1's exactness
 tests run it. Rejected: the copy path at scale 1 only (it is as slow there), dithered units through the copy (it keeps
 the between-step values, so it buys no exactness).
+
+## Runs of draws through the constant buffer (2026-12-06)
+Every unit pushed its own uniforms, and SDL_GPU's Vulkan backend rebinds all four descriptor sets after a push: with
+the copies gone, that was a third of the main thread in battle on an Adreno 730, which held the game at 49 to 50 fps
+at scale 2. Up to 11 units in the same pipeline, under the same scissor and with a compatible replacement now go as one
+push (arrays of geometries and units filling one 4 KiB uniform section) and one instanced draw; a unit whose scissor is
+disjoint from the run's waits for its own run, so widescreen's second copy of each primitive does not split the 4:3
+screen's runs (the two orders write the same pixels). Measured there: scale 2 and scale 3 (widescreen) at 60 fps in
+battle, 2.5 to 7 units a bind. Rejected: the units in a storage buffer, and a copy of the whole unit per pixel; either
+one doubled the same GPU's fragment cost (fragment-bound at 99% even on 2D screens), where the constant buffer read
+field by field costs nothing measurable.

@@ -367,10 +367,13 @@ against the PS1 or an emulator) are listed in `psyq/README.md` "Behaviour assume
   pixel shader is gpu.c's pixel pipeline in integers (attributes from gpu.c's plane equations, coverage by the GPU);
   dithering and the mask test read a copy of the target refreshed per triangle or segment where something was drawn
   since; semi-transparency goes through the fixed-function blender (the four modes are its factors and ops; a textured
-  unit is two draws, its opaque texels and its bit-15 texels), except under the mask test, which keeps the copy;
+  unit is two draws, its opaque texels and its bit-15 texels, unless its CLUT holds only one kind), except under the
+  mask test, which keeps the copy;
   `<PREFIX>_BLEND=shader` blends from the copy everywhere (the exact path the scale-1 tests run). Texels come from a
   copy of the software VRAM uploaded in stream order from gpu.c's write stamps; an overlapping copy that smears takes
-  its result from the VRAM. With `heavy` logs a line a second counts a frame's render passes, copies (background copies
+  its result from the VRAM. Up to 11 units in the same pipeline and scissor go as one push and one instanced draw (a
+  run; a unit under a disjoint scissor, widescreen's copy of a primitive, waits for its own). With `heavy` logs a line
+  a second counts a frame's draws and runs, render passes, copies (background copies
   by cause), uploads and the time recording, waiting on the GPU and acquiring the swapchain. `<PREFIX>_PRESENT`
   (`mailbox`, `immediate`, `vsync`) forces the window's present mode.
   - **Internal scale 1** (the default): with `<PREFIX>_BLEND=shader` the target equals the software VRAM, so the
