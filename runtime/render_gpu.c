@@ -94,7 +94,9 @@ enum {
     F_PAIRS = 64,
     F_BACKGROUND = 128,
     F_PRECISE = 256, /* a triangle at sub-pixel positions, attributes from the float planes `sp` */
-    F_REPLACED = 512 /* a texture pack's replacement (render_gpu_packs.c) is sampled instead of the VRAM */
+    F_REPLACED = 512, /* a texture pack's replacement (render_gpu_packs.c) is sampled instead of the VRAM */
+    F_HW_BLEND = 1024, /* the semi-transparent pixels only, blended by the fixed-function blender (raster_blend) */
+    F_HW_OPAQUE = 2048 /* the opaque pixels only of a textured semi-transparent unit split for the blender */
 };
 
 typedef struct {
@@ -119,6 +121,7 @@ typedef struct {
     RasterGeometry geometry;
     RasterUnit unit;
     SDL_GPUTexture *replacement; /* F_REPLACED: the texture, sampled linearly or nearest */
+    int pipe;                    /* 0: pipe_raster; 1 + abr: pipe_blend[abr] (F_HW_BLEND) */
     int linear;
     int mesh_slot;
     int mesh_ofs_x, mesh_ofs_y;
@@ -171,6 +174,8 @@ static struct {
     int pair_x0;                           /* >= 0: the drawing area's x0 the per-pair rule uses (a wide copy) */
     SDL_GPUShader *raster_vert, *raster_frag;
     SDL_GPUGraphicsPipeline *pipe_raster;
+    SDL_GPUGraphicsPipeline *pipe_blend[4]; /* the semi-transparency modes in the fixed-function blender */
+    int blend;                             /* 1: semi-transparent units through pipe_blend (raster_blend) */
     SDL_GPUTexture *vram_target;           /* RGBA8 1024 scale x 512 scale: the rasteriser's VRAM */
     SDL_GPUTexture *background;            /* its copy, what units read */
     SDL_GPUTexture *mirror;                /* R16_UINT 1024x1024: the software VRAM's copy */
@@ -186,6 +191,15 @@ static struct {
     u8 dirty[TILES_Y][TILES_X];            /* drawn into since the tile's last background copy */
     SDL_GPUFence *inflight[RENDER_INFLIGHT]; /* the last frames' fences: at most RENDER_INFLIGHT frames queued */
     unsigned frame;
+
+    /* "heavy" logs: a line a second of what the frames cost (render_gpu_stat) */
+    struct {
+        long long sec0;
+        unsigned frames, presents, null_swaps, passes, mesh_passes, copy_passes, uploads, copies;
+        long long fence_ns, acquire_ns, run_ns;
+        unsigned bg[5]; /* background copies by what asked: a semi draw, a mask-tested draw, a transfer, a VRAM copy,
+                           a mirror */
+    } st;
 
     /* Native 3D Z-buffered mesh overlay (port_gpu_mesh.h). */
     SDL_GPUShader *mesh_vert, *mesh_frag;
@@ -318,6 +332,7 @@ static int clip(int *x, int *y, int *w, int *h) {
 }
 
 /* Before a unit reads the target over this rectangle: the dirty tiles in it are copied to the background. */
+static int bg_reason; /* r.st.bg's index for the next sync_background */
 static void sync_background(int x, int y, int w, int h) {
     int tx0, ty0, tx1, ty1, tx, ty, dirty = 0;
     Record *e;
@@ -334,6 +349,7 @@ static void sync_background(int x, int y, int w, int h) {
     if (!dirty) {
         return;
     }
+    r.st.bg[bg_reason]++;
     e = rec_add(REC_BACKGROUND);
     e->x = tx0 * TILE;
     e->y = ty0 * TILE;
@@ -380,6 +396,37 @@ static void rect_geometry(Record *e, int x, int y, int w, int h) {
     e->geometry.rect[3] = (float)(y + h);
 }
 
+/* Semi-transparency through the fixed-function blender. Reading the background from a copy of the target ends the
+ * render pass before every unit that overlaps one drawn since: the battles' techniques and some arenas draw hundreds
+ * of overlapping semi-transparent particles a frame, and the passes and copies cost more CPU than the whole game (a
+ * Snapdragon 8 Gen 1: 600 to 1300 copies a frame, 13 to 25 ms of driver work, at any internal scale). The PS1's four
+ * modes are the blender's: B/2 + F/2 (B takes a constant of 0.5; the shader gives F/2, since a modulated texel may
+ * exceed 255 before the blend), B + F, B - F (reverse subtract), B + F/4 (the shader gives F/4); the mask bit in
+ * alpha is written, not blended. A textured unit blends only its texels with bit 15, so it becomes two draws over
+ * disjoint pixels: the opaque texels through pipe_raster, then the semi-transparent ones through the blender. Above
+ * scale 1 the picture is the shader path's but for mode 0's rounding: the device quantises F/2 to 8 bits before the
+ * blend and rounds B/2 + F/2 to the nearest, where the shift truncates (B + F) (one 8-bit step, two where such units
+ * stack; no offset can fix it, the tie's direction depending on both parities); at scale 1 the target keeps the values between 5-bit steps the blend makes, and a dithered
+ * unit is dithered before the blend instead of after it (one step at most). A mask-tested unit keeps the background
+ * copy. `<prefix>_BLEND=shader` keeps the exact path everywhere (the exactness tests). */
+static void raster_blend(Record *e) {
+    int textured = e->unit.kind[3] != 0;
+    if (!(e->unit.kind[1] & F_HW_BLEND)) {
+        return;
+    }
+    if (textured) {
+        Record half = *e;
+        Record *b;
+        e->unit.kind[1] = (e->unit.kind[1] & ~F_HW_BLEND) | F_HW_OPAQUE;
+        e->pipe = 0;
+        b = rec_add(REC_DRAW); /* may move r.recs: e is not used after this */
+        *b = half;
+        b->pipe = 1 + half.unit.kind[2];
+    } else {
+        e->pipe = 1 + e->unit.kind[2];
+    }
+}
+
 /* A texture pack's replacement for a textured triangle's or rectangle's unit (render_gpu_packs.c), when packs are
  * loaded and one has the unit's texture. */
 static void replace(Record *e, const GpuEvent *ev) {
@@ -402,6 +449,9 @@ static void unit_mode(RasterUnit *u, int op, const GpuEvent *ev) {
     u->kind[1] = (ev->raw ? F_RAW : 0) | (ev->semi ? F_SEMI : 0) | (ev->gouraud ? F_GOURAUD : 0) |
                  (ev->dither ? F_DITHER : 0) | (ev->set_mask ? F_SET_MASK : 0) | (ev->check_mask ? F_CHECK_MASK : 0) |
                  (ev->semi || ev->check_mask ? F_BACKGROUND : 0);
+    if (r.blend && ev->semi && !ev->check_mask) {
+        u->kind[1] = (u->kind[1] & ~F_BACKGROUND) | F_HW_BLEND; /* no background copy: raster_blend */
+    }
     u->kind[2] = ev->abr;
     u->kind[3] = ev->textured;
     u->tex[0] = ev->tex_x;
@@ -526,6 +576,7 @@ static void raster_triangle(const GpuEvent *ev) {
     u.cmax[2] = SDL_max(a->b, SDL_max(b->b, c->b));
     sync_texture(ev, vmin, vmax);
     if (u.kind[1] & F_BACKGROUND) {
+        bg_reason = (u.kind[1] & F_SEMI) ? 0 : 1;
         sync_background(x0, y0, x1 - x0 + 1, y1 - y0 + 1);
     }
     if (precise) {
@@ -540,6 +591,7 @@ static void raster_triangle(const GpuEvent *ev) {
     e->geometry.v01[3] = precise ? pos[1][1] : (float)b->y;
     e->geometry.v2[0] = precise ? pos[2][0] : (float)c->x;
     e->geometry.v2[1] = precise ? pos[2][1] : (float)c->y;
+    raster_blend(e);
     mark_dirty(x0, y0, x1 - x0 + 1, y1 - y0 + 1);
 }
 
@@ -575,11 +627,13 @@ static void raster_rect(const GpuEvent *ev) {
     u.col[2] = ev->v[0].b;
     sync_texture(ev, ev->v[0].v + (y - ev->y), ev->v[0].v + (y - ev->y) + h - 1);
     if (u.kind[1] & F_BACKGROUND) {
+        bg_reason = (u.kind[1] & F_SEMI) ? 0 : 1;
         sync_background(x, y, w, h);
     }
     e = draw_add(&u, 6, x, y, w, h);
     replace(e, ev);
     rect_geometry(e, x, y, w, h);
+    raster_blend(e);
     mark_dirty(x, y, w, h);
 }
 
@@ -654,10 +708,12 @@ static void raster_segment(const GpuEvent *ev) {
     u.nbu[1] = cb->g - ca->g;
     u.nbu[2] = cb->b - ca->b;
     if (u.kind[1] & F_BACKGROUND) {
+        bg_reason = (u.kind[1] & F_SEMI) ? 0 : 1;
         sync_background(x0, y0, w, h);
     }
     e = draw_add(&u, 6, x0, y0, w, h);
     rect_geometry(e, x0, y0, w, h);
+    raster_blend(e);
     mark_dirty(x0, y0, w, h);
 }
 
@@ -722,6 +778,7 @@ static void raster_load(int x, int y, int w, int h, int check_mask) {
     for (k = 0; k < n; k++) {
         Record *e;
         if (check_mask) {
+            bg_reason = 2;
             sync_background(piece[k][0], piece[k][1], piece[k][2], piece[k][3]);
         }
         e = draw_add(&u, 6, piece[k][0], piece[k][1], piece[k][2], piece[k][3]);
@@ -781,6 +838,7 @@ static void raster_copy(const GpuEvent *ev) {
             int dx = (ev->x + xs[i]) & 1023, dy = (ev->y + ys[j]) & 511;
             int sx = (ev->sx + xs[i]) & 1023, sy = (ev->sy + ys[j]) & 511;
             Record *e;
+            bg_reason = 3;
             sync_background(sx, sy, pw, ph);
             sync_background(dx, dy, pw, ph);
             u.s2[2] = sx - dx;
@@ -900,6 +958,7 @@ void render_gpu_unit_mirror(int sx, int sy, int dx, int dy, int w, int h) {
     memset(&u, 0, sizeof(u));
     u.kind[0] = OP_COPY;
     u.kind[1] = F_BACKGROUND;
+    bg_reason = 4;
     sync_background(sx, sy, w, h);
     u.s2[2] = sx - dx;
     u.s2[3] = sy - dy;
@@ -932,7 +991,8 @@ static void render_release(void) {
         SDL_GPUTransferBuffer *buffers[] = { r.download, r.upload, r.overlay_upload, r.staging_buf, r.vram_download,
                                              r.mesh_vbuf_upload };
         SDL_GPUGraphicsPipeline *pipes[] = { r.pipe_off, r.pipe_swap, r.pipe_vram_off, r.pipe_vram_swap,
-                                             r.pipe_overlay_off, r.pipe_overlay_swap, r.pipe_raster, r.pipe_mesh3d };
+                                             r.pipe_overlay_off, r.pipe_overlay_swap, r.pipe_raster, r.pipe_mesh3d,
+                                             r.pipe_blend[0], r.pipe_blend[1], r.pipe_blend[2], r.pipe_blend[3] };
         SDL_GPUShader *shaders[] = { r.frag, r.vert, r.frag_vram, r.overlay_frag, r.raster_vert, r.raster_frag,
                                      r.mesh_vert, r.mesh_frag };
         size_t i;
@@ -1041,6 +1101,31 @@ static SDL_GPUGraphicsPipeline *render_overlay_pipeline(SDL_GPUShader *vert, SDL
     return SDL_CreateGPUGraphicsPipeline(r.device, &ci);
 }
 
+/* The rasteriser's pipeline for semi-transparency mode abr in the blender (raster_blend): the colour blended, the mask
+ * bit in alpha written as the shader gives it. */
+static SDL_GPUGraphicsPipeline *render_blend_pipeline(SDL_GPUShader *vert, SDL_GPUShader *frag, int abr) {
+    SDL_GPUGraphicsPipelineCreateInfo ci;
+    SDL_GPUColorTargetDescription target;
+    memset(&ci, 0, sizeof(ci));
+    memset(&target, 0, sizeof(target));
+    target.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+    target.blend_state.enable_blend = true;
+    target.blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE; /* mode 0: the shader gives F / 2 */
+    target.blend_state.dst_color_blendfactor = abr == 0 ? SDL_GPU_BLENDFACTOR_CONSTANT_COLOR : SDL_GPU_BLENDFACTOR_ONE;
+    target.blend_state.color_blend_op = abr == 2 ? SDL_GPU_BLENDOP_REVERSE_SUBTRACT : SDL_GPU_BLENDOP_ADD;
+    target.blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+    target.blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ZERO;
+    target.blend_state.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
+    ci.vertex_shader = vert;
+    ci.fragment_shader = frag;
+    ci.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+    ci.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+    ci.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+    ci.target_info.color_target_descriptions = &target;
+    ci.target_info.num_color_targets = 1;
+    return SDL_CreateGPUGraphicsPipeline(r.device, &ci);
+}
+
 static SDL_GPUTexture *render_texture(SDL_GPUTextureFormat format, int w, int h, SDL_GPUTextureUsageFlags usage) {
     SDL_GPUTextureCreateInfo ti;
     memset(&ti, 0, sizeof(ti));
@@ -1095,7 +1180,15 @@ int render_gpu_open(SDL_Window *window, char *why, size_t why_size) {
             return render_fail(why, why_size, "SDL_ClaimWindowForGPUDevice");
         }
         r.window = window;
-        if (SDL_WindowSupportsGPUPresentMode(r.device, window, SDL_GPU_PRESENTMODE_MAILBOX)) {
+        /* DW3_PRESENT (mailbox, immediate or vsync; Android: the debug.dw3.present property, android_entry.c) forces
+         * one: on an Adreno phone mailbox is suspected of freezing the picture while the game runs on. */
+        const char *want = getenv(PSXSTACK_GAME_ENV_PREFIX "_PRESENT");
+        if (want != NULL && strcmp(want, "vsync") == 0) {
+            /* FIFO: every swapchain supports it */
+        } else if (want != NULL && strcmp(want, "immediate") == 0 &&
+                   SDL_WindowSupportsGPUPresentMode(r.device, window, SDL_GPU_PRESENTMODE_IMMEDIATE)) {
+            mode = SDL_GPU_PRESENTMODE_IMMEDIATE;
+        } else if (SDL_WindowSupportsGPUPresentMode(r.device, window, SDL_GPU_PRESENTMODE_MAILBOX)) {
             mode = SDL_GPU_PRESENTMODE_MAILBOX;
         } else if (SDL_WindowSupportsGPUPresentMode(r.device, window, SDL_GPU_PRESENTMODE_IMMEDIATE)) {
             mode = SDL_GPU_PRESENTMODE_IMMEDIATE;
@@ -1171,6 +1264,20 @@ int render_gpu_raster_start(int scale, char *why, size_t why_size) {
         return 0;
     }
     r.pipe_raster = render_pipeline(r.raster_vert, r.raster_frag, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM);
+    {
+        const char *b = getenv(PSXSTACK_GAME_ENV_PREFIX "_BLEND");
+        int abr;
+        r.blend = !(b != NULL && strcmp(b, "shader") == 0);
+        for (abr = 0; r.blend && abr < 4; abr++) {
+            r.pipe_blend[abr] = render_blend_pipeline(r.raster_vert, r.raster_frag, abr);
+            if (r.pipe_blend[abr] == NULL) {
+                port_log("renderer: gpu: no blend pipeline (%s); semi-transparency from background copies",
+                         SDL_GetError());
+                r.blend = 0;
+            }
+        }
+        port_log("renderer: gpu: semi-transparency %s", r.blend ? "in the blender" : "from background copies");
+    }
     r.mirror = render_texture(SDL_GPU_TEXTUREFORMAT_R16_UINT, VRAM_W, MIRROR_H, SDL_GPU_TEXTUREUSAGE_SAMPLER);
     r.no_replacement = render_texture(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, 1, 1, SDL_GPU_TEXTUREUSAGE_SAMPLER);
     {
@@ -1221,6 +1328,7 @@ int render_gpu_raster_start(int scale, char *why, size_t why_size) {
     memset(r.dirty, 1, sizeof(r.dirty));
     raster_load(0, 0, VRAM_W, VRAM_H, 0); /* the target starts as the VRAM is now */
     r.raster = 1;
+    port_log("renderer: gpu: internal scale %d (a %dx%d target)", r.scale, r.cols * r.scale, VRAM_H * r.scale);
     gpu_set_listener(raster_event);
     render_subpixel_start(r.scale);
     return 1;
@@ -1248,7 +1356,7 @@ static void raster_run(SDL_GPUCommandBuffer *cb) {
     SDL_GPURenderPass *pass = NULL;
     SDL_GPUCopyPass *copy = NULL;
     SDL_GPUTexture *bound = NULL; /* the replacement's slot */
-    int bound_linear = 0;
+    int bound_linear = 0, bound_pipe = 0;
     size_t i;
 
     if (r.nstaging > 0) {
@@ -1360,7 +1468,13 @@ static void raster_run(SDL_GPUCommandBuffer *cb) {
                 ct.load_op = SDL_GPU_LOADOP_LOAD;
                 ct.store_op = SDL_GPU_STOREOP_STORE;
                 pass = SDL_BeginGPURenderPass(cb, &ct, 1, NULL);
+                r.st.passes++;
                 SDL_BindGPUGraphicsPipeline(pass, r.pipe_raster);
+                bound_pipe = 0;
+                if (r.blend) {
+                    SDL_FColor half = { 0.5f, 0.5f, 0.5f, 0.5f }; /* mode 0's factors */
+                    SDL_SetGPUBlendConstants(pass, half);
+                }
                 bind[0].texture = r.mirror;
                 bind[0].sampler = r.sampler;
                 bind[1].texture = r.background;
@@ -1369,6 +1483,19 @@ static void raster_run(SDL_GPUCommandBuffer *cb) {
                 bind[2].sampler = r.sampler;
                 SDL_BindGPUFragmentSamplers(pass, 0, bind, 3);
                 bound = NULL;
+            }
+            if (e->pipe != bound_pipe) {
+                SDL_GPUTextureSamplerBinding bind[3];
+                SDL_BindGPUGraphicsPipeline(pass, e->pipe ? r.pipe_blend[e->pipe - 1] : r.pipe_raster);
+                bind[0].texture = r.mirror;
+                bind[0].sampler = r.sampler;
+                bind[1].texture = r.background;
+                bind[1].sampler = r.sampler;
+                bind[2].texture = r.no_replacement;
+                bind[2].sampler = r.sampler;
+                SDL_BindGPUFragmentSamplers(pass, 0, bind, 3);
+                bound = NULL;
+                bound_pipe = e->pipe;
             }
             if (e->replacement != NULL && (e->replacement != bound || e->linear != bound_linear)) {
                 SDL_GPUTextureSamplerBinding rb;
@@ -1423,6 +1550,7 @@ static void raster_run(SDL_GPUCommandBuffer *cb) {
                     dt.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
                     dt.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
                     mpass = SDL_BeginGPURenderPass(cb, &ct, 1, &dt);
+                    r.st.mesh_passes++;
                     if (mpass != NULL) {
                         SDL_BindGPUGraphicsPipeline(mpass, r.pipe_mesh3d);
                         tb.texture = r.mesh_tex[ms->tex_id];
@@ -1454,8 +1582,10 @@ static void raster_run(SDL_GPUCommandBuffer *cb) {
         }
         if (copy == NULL) {
             copy = SDL_BeginGPUCopyPass(cb);
+            r.st.copy_passes++;
         }
         if (e->kind == REC_UPLOAD) {
+            r.st.uploads++;
             SDL_GPUTextureTransferInfo src;
             SDL_GPUTextureRegion dst;
             memset(&src, 0, sizeof(src));
@@ -1475,6 +1605,7 @@ static void raster_run(SDL_GPUCommandBuffer *cb) {
             SDL_GPUTextureLocation src, dst;
             memset(&src, 0, sizeof(src));
             memset(&dst, 0, sizeof(dst));
+            r.st.copies++;
             src.texture = r.vram_target;
             dst.texture = r.background;
             src.x = dst.x = (Uint32)(e->x * r.scale);
@@ -1518,9 +1649,37 @@ static void mesh_slots_age(void) {
     }
 }
 
+/* With "heavy" logs, a line a second: the frames' render passes (each one on a tiler GPU loads and stores the whole
+ * 1024 scale x 512 scale target), copies, and the time spent waiting on the GPU (fence) and on the swapchain
+ * (acquire). Measures the Android reports of a slow internal scale 2 in the battles' techniques. */
+static void render_gpu_stat(void) {
+    long long now = (long long)SDL_GetTicksNS();
+    if (r.st.sec0 == 0) {
+        r.st.sec0 = now;
+        return;
+    }
+    if (now - r.st.sec0 < 1000000000LL) {
+        return;
+    }
+    if (port_log_verbose()) {
+        unsigned f = r.st.frames ? r.st.frames : 1;
+        port_log("renderer: gpu: 1 s: %u frames, %u presents (%u without an image); a frame: %.1f passes, %.1f mesh "
+                 "passes, %.1f copy passes, %.1f uploads, %.1f copies; run %.2f ms, fence wait %.2f ms, acquire "
+                 "%.2f ms; copies: semi %.1f, mask %.1f, transfer %.1f, vram copy %.1f, mirror %.1f",
+                 r.st.frames, r.st.presents, r.st.null_swaps, (double)r.st.passes / f, (double)r.st.mesh_passes / f,
+                 (double)r.st.copy_passes / f, (double)r.st.uploads / f, (double)r.st.copies / f,
+                 r.st.run_ns / 1e6 / f, r.st.fence_ns / 1e6 / f, r.st.acquire_ns / 1e6 / f,
+                 (double)r.st.bg[0] / f, (double)r.st.bg[1] / f, (double)r.st.bg[2] / f, (double)r.st.bg[3] / f,
+                 (double)r.st.bg[4] / f);
+    }
+    memset(&r.st, 0, sizeof(r.st));
+    r.st.sec0 = now;
+}
+
 void render_gpu_frame(void) {
     SDL_GPUCommandBuffer *cb;
     SDL_GPUFence **slot;
+    long long t0;
     if (!r.raster) {
         return;
     }
@@ -1531,16 +1690,22 @@ void render_gpu_frame(void) {
     /* The frame RENDER_INFLIGHT frames ago must be done: a run without a window (nothing else waits: no swapchain)
      * never queues more than that, however slow the device. */
     slot = &r.inflight[r.frame++ % RENDER_INFLIGHT];
+    r.st.frames++;
+    t0 = (long long)SDL_GetTicksNS();
     if (*slot != NULL) {
         SDL_WaitForGPUFences(r.device, true, slot, 1);
         SDL_ReleaseGPUFence(r.device, *slot);
         *slot = NULL;
     }
+    r.st.fence_ns += (long long)SDL_GetTicksNS() - t0;
     cb = SDL_AcquireGPUCommandBuffer(r.device);
     if (cb == NULL) {
         port_fatal("renderer: gpu: SDL_AcquireGPUCommandBuffer: %s", SDL_GetError());
     }
+    t0 = (long long)SDL_GetTicksNS();
     raster_run(cb);
+    r.st.run_ns += (long long)SDL_GetTicksNS() - t0;
+    render_gpu_stat();
     mesh_slots_age();
     *slot = SDL_SubmitGPUCommandBufferAndAcquireFence(cb);
     if (*slot == NULL) {
@@ -1756,9 +1921,18 @@ int render_gpu_present(const u32 *pixels, int w, int h, const int *vram_xy, Rend
         SDL_CancelGPUCommandBuffer(cb);
         goto failed;
     }
-    if (!SDL_WaitAndAcquireGPUSwapchainTexture(cb, r.window, &swap, &sw, &sh)) {
-        SDL_SubmitGPUCommandBuffer(cb); /* the units recorded into it still run */
-        goto failed;
+    {
+        long long t0 = (long long)SDL_GetTicksNS();
+        int ok = SDL_WaitAndAcquireGPUSwapchainTexture(cb, r.window, &swap, &sw, &sh);
+        r.st.acquire_ns += (long long)SDL_GetTicksNS() - t0;
+        r.st.presents++;
+        if (ok && swap == NULL) {
+            r.st.null_swaps++;
+        }
+        if (!ok) {
+            SDL_SubmitGPUCommandBuffer(cb); /* the units recorded into it still run */
+            goto failed;
+        }
     }
     if (swap != NULL) { /* NULL: the window is minimised or occluded; nothing to draw this frame */
         SDL_GPUGraphicsPipeline *pipe = vram_xy != NULL ? (r.pipe_vram_swap ? r.pipe_vram_swap : r.pipe_vram_off)

@@ -3,8 +3,9 @@
 // internal scale N (res.x): a VRAM pixel is N x N target pixels. Each channel is held in 8-bit units, the mask bit in
 // alpha: at scale 1 exactly gpu.c's 5-bit value << 3, so every write is exact; above it gpu.c's 8-bit pipeline without
 // dithering, the low bits kept. Blending, dithering and the mask test read the background from a copy of the target
-// (`background`, refreshed by the renderer before every unit that reads it), never from the fixed-function blender
-// (DECISIONS "The hardware renderer"). Texels and CLUTs come from the copy of the software VRAM (`vram`, R16_UINT, at
+// (`background`, refreshed by the renderer before every unit that reads it); by default a semi-transparent unit
+// without the mask test is blended by the fixed-function blender instead (F_HW_BLEND, render_gpu.c raster_blend), and
+// this shader gives only F's contribution. Texels and CLUTs come from the copy of the software VRAM (`vram`, R16_UINT, at
 // scale 1), uploaded in stream order. Above scale 1 a triangle at sub-pixel positions (F_PRECISE) takes its attributes
 // from float planes instead (`sp`, render_gpu_subpixel.c).
 Texture2D<uint> vram : register(t0, space2);
@@ -55,6 +56,10 @@ cbuffer Unit : register(b0, space3) {
 #define F_BACKGROUND 128
 #define F_PRECISE 256
 #define F_REPLACED 512
+// The fixed-function blender's halves (runtime/render_gpu.c raster_blend): F_HW_BLEND, the semi-transparent pixels
+// only, whose output is F's contribution to the blend (B is the blender's); F_HW_OPAQUE, the opaque pixels only.
+#define F_HW_BLEND 1024
+#define F_HW_OPAQUE 2048
 
 static const int dither_table[16] = { -4, 0, -3, 1, 2, -2, 3, -1, -3, 1, -4, 0, 3, -1, 2, -2 };
 
@@ -285,12 +290,16 @@ float4 main(float4 pos : SV_Position) : SV_Target0 {
             stp = (t & 0x8000u) != 0;
         }
         semi = semi && stp;
+        if (((flags & F_HW_OPAQUE) && semi) || ((flags & F_HW_BLEND) && !semi)) {
+            discard;
+        }
         if (eight) {
             f = (flags & F_RAW) ? t8 : (t8 * c) >> 7;
         } else if (flags & F_RAW) {
             f = tc;
         } else if (semi && abr == 3) {
-            // Mode 3: the quarter of the modulated texel, added to the background.
+            // Mode 3: the quarter of the modulated texel, added to the background (F_HW_BLEND: no background read,
+            // bg8 is 0, so this is the contribution the blender adds).
             f = (flags & F_GOURAUD) ? (tc * c) >> 9 : ((tc >> 2) * c) >> 7;
             return out8(clamp((bg8 >> 3) + f, 0, 31) << 3, stp || set_mask);
         } else {
@@ -301,13 +310,24 @@ float4 main(float4 pos : SV_Position) : SV_Target0 {
     }
     if (eight) {
         int d = hires ? 0 : dither_table[(p.y & 3) * 4 + (p.x & 3)];
-        if (semi) {
+        if (semi && (flags & F_HW_BLEND)) {
+            // The contribution, halved or quartered here (a modulated texel may exceed 255 before the blend, which
+            // saturates only after it); dithered (scale 1) before the blend, not after.
+            f = abr == 0 ? f >> 1 : abr == 3 ? f >> 2 : f;
+        } else if (semi) {
             f = int3(blend(abr, bg8.r, f.r, 255), blend(abr, bg8.g, f.g, 255), blend(abr, bg8.b, f.b, 255));
         }
         f = clamp(f + d, 0, 255);
         return out8(hires ? f : (f >> 3) << 3, stp || set_mask);
     }
-    if (semi) {
+    if (semi && (flags & F_HW_BLEND)) {
+        if (abr == 0) {
+            // Half of F in 8-bit units (F << 3 >> 1, up to 62 x 4): with B / 2 the target holds 4 (B + F), whose
+            // 5-bit value is (B + F) >> 1, the mode's.
+            return out8(f * 4, stp || set_mask);
+        }
+        f = min(abr == 3 ? f >> 2 : f, 31);
+    } else if (semi) {
         int3 b5 = bg8 >> 3;
         f = int3(blend(abr, b5.r, f.r, 31), blend(abr, b5.g, f.g, 31), blend(abr, b5.b, f.b, 31));
     } else {

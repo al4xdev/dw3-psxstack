@@ -210,3 +210,16 @@ tick, not where the handler runs: the handler is inside the tick, and a switch t
 the interrupted fiber; at the tick's end the interrupted fiber is suspended right after its tick, as the PS1's task
 right after the interrupt. So every switch is a deterministic function of the game's execution, and a run with
 fibers is as repeatable as one without.
+
+## Semi-transparency in the fixed-function blender by default (2026-12-06)
+The rasteriser read a semi-transparent unit's background from a copy of its target, which ends the render pass before
+every unit that overlaps one drawn since. Battle techniques and some arenas draw hundreds of overlapping particles a
+frame: on a Snapdragon 8 Gen 1 (Adreno 730) 600 to 1300 copies a frame took 13 to 25 ms of driver work on the CPU, at
+every internal scale (the cost is per pass, not per pixel), and the game fell to 18 to 33 fps; widescreen doubles it.
+The four modes are the blender's factors (B/2 + F/2, B + F, B - F, B + F/4, the shader giving F's share), so such units
+no longer copy: measured 0 copies and 1 to 4 passes a frame there. Above scale 1 the picture is the copy path's but for
+mode 0's rounding (the device quantises F/2 before the blend and rounds where the shift truncates: one 8-bit step); at
+scale 1 a blended pixel is within one 5-bit step of the software VRAM (the target keeps the values between steps, and
+a dithered unit dithers before the blend). The copy path stays behind `<PREFIX>_BLEND=shader`, and scale 1's exactness
+tests run it. Rejected: the copy path at scale 1 only (it is as slow there), dithered units through the copy (it keeps
+the between-step values, so it buys no exactness).

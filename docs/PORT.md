@@ -365,11 +365,17 @@ against the PS1 or an emulator) are listed in `psyq/README.md` "Behaviour assume
   decoded command stream (gpu.c's listener: every triangle, rectangle, line segment, fill, copy and transfer) into a
   VRAM target of its own, and a 15-bit display is presented from it (24-bit displays stay the software image). Its
   pixel shader is gpu.c's pixel pipeline in integers (attributes from gpu.c's plane equations, coverage by the GPU);
-  blending, dithering and the mask test read a copy of the target refreshed per triangle or segment where something was
-  drawn since (no fixed-function blending); texels come from a copy of the software VRAM uploaded in stream order from
-  gpu.c's write stamps; an overlapping copy that smears takes its result from the VRAM.
-  - **Internal scale 1** (the default): the target equals the software VRAM, so the picture is the software path's
-    (the first game's gpu golden family and its replays, whole VRAM, NVIDIA and lavapipe).
+  dithering and the mask test read a copy of the target refreshed per triangle or segment where something was drawn
+  since; semi-transparency goes through the fixed-function blender (the four modes are its factors and ops; a textured
+  unit is two draws, its opaque texels and its bit-15 texels), except under the mask test, which keeps the copy;
+  `<PREFIX>_BLEND=shader` blends from the copy everywhere (the exact path the scale-1 tests run). Texels come from a
+  copy of the software VRAM uploaded in stream order from gpu.c's write stamps; an overlapping copy that smears takes
+  its result from the VRAM. With `heavy` logs a line a second counts a frame's render passes, copies (background copies
+  by cause), uploads and the time recording, waiting on the GPU and acquiring the swapchain. `<PREFIX>_PRESENT`
+  (`mailbox`, `immediate`, `vsync`) forces the window's present mode.
+  - **Internal scale 1** (the default): with `<PREFIX>_BLEND=shader` the target equals the software VRAM, so the
+    picture is the software path's (the first game's gpu golden family and its replays, whole VRAM, NVIDIA and
+    lavapipe); with the blender (the default) a blended pixel is within one 5-bit step of it.
   - **Internal scale 2 to 8** (`--internal-scale N`, `video.internal_scale`, the launcher's Resolution slider): the
     target is 1024N x 512N, each VRAM pixel N x N target pixels. Triangles are drawn at that resolution (a target pixel
     samples coverage at its top-left corner, so straight edges on whole coordinates meet rectangles on block
