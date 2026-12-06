@@ -409,9 +409,43 @@ static void rect_geometry(Record *e, int x, int y, int w, int h) {
  * stack; no offset can fix it, the tie's direction depending on both parities); at scale 1 the target keeps the values between 5-bit steps the blend makes, and a dithered
  * unit is dithered before the blend instead of after it (one step at most). A mask-tested unit keeps the background
  * copy. `<prefix>_BLEND=shader` keeps the exact path everywhere (the exactness tests). */
+/* What a CLUT texture's visible texels can be: bit 0 some opaque one (a non-zero entry without bit 15), bit 1 some
+ * semi-transparent one (with it). Every entry of the CLUT is looked at, as the VRAM holds it at this point of the
+ * stream, so a texture that uses part of it may be split when it need not be, never the reverse. A 15-bit texture or a
+ * pack's replacement (whose alpha decides): 3. */
+static int clut_kinds(const RasterUnit *u) {
+    const u16 *vram = gpu_vram_pixels();
+    int depth = u->kind[3], n, k, kinds = 0;
+    const u16 *row;
+    if ((depth != 1 && depth != 2) || (u->kind[1] & F_REPLACED)) {
+        return 3;
+    }
+    n = depth == 1 ? 16 : 256;
+    row = vram + (size_t)(u->tex[3] & (gpu_vram_rows() - 1)) * (size_t)gpu_vram_stride();
+    for (k = 0; k < n && kinds != 3; k++) {
+        u16 c = row[(u->tex[2] + k) & 1023]; /* gpu.c wraps the CLUT's x */
+        if (c != 0) {
+            kinds |= (c & 0x8000) ? 2 : 1;
+        }
+    }
+    return kinds;
+}
+
 static void raster_blend(Record *e) {
-    int textured = e->unit.kind[3] != 0;
+    int textured = e->unit.kind[3] != 0, kinds;
     if (!(e->unit.kind[1] & F_HW_BLEND)) {
+        return;
+    }
+    /* Most effects' CLUTs are all semi-transparent (or all opaque): one draw, not two over the same pixels with a
+     * pipeline change between them (each change costs the driver new descriptor sets). */
+    kinds = textured ? clut_kinds(&e->unit) : 2;
+    if (kinds != 3) {
+        if (kinds & 2) {
+            e->pipe = 1 + e->unit.kind[2];
+        } else {
+            e->unit.kind[1] = (e->unit.kind[1] & ~F_HW_BLEND) | F_HW_OPAQUE;
+            e->pipe = 0;
+        }
         return;
     }
     if (textured) {
