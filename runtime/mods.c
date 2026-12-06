@@ -325,7 +325,9 @@ static void ff_apply(void) {
     ff.active = on;
     port_pace_set(target);
     port_video_set_present_cap(on ? 60 : 0);
-    port_audio_set_mute(on && (wanted || ff.requested < 2) && f->values[FF_MUTE].number != 0);
+    /* A request of 2 (a game's own loads, run unlimited) always mutes: it runs many vsyncs a second, and the device
+     * keeps only what its queue holds, so unmuted it played the music in 20 ms pieces. A cut is cleaner. */
+    port_audio_set_mute(on && (ff.requested >= 2 || f->values[FF_MUTE].number != 0));
     port_log("fast-forward: %s at frame %ld, %.3f s (pace %ld)%s", on ? "on" : "off", port_frames, ff_seconds(),
              port_pace_get(), ff.requested && !wanted ? " (a cutscene's waits)" : "");
 }

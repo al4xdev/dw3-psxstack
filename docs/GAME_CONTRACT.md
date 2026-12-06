@@ -133,7 +133,8 @@ C the game compiles into the port alongside the runtime. It implements:
   canvas: docs/PORT.md "Rendering"), `port_video_widescreen_pad()` how far past the display's edges its 2D may draw,
   and `port_video_vram_extend()` gives it a 1024x1024 VRAM for the textures that takes;
   `port_fast_forward_request()` lets a game mod ask for
-  fast-forward.
+  fast-forward (1: at fast_forward's speed, muted if its option says so; 2: unlimited and muted, for the game's own
+  loads).
 - **Save states:** `game_savestate(PortState *s)` names the adapter's own state that lives across vsyncs outside the
   game's sections (its mods' statics: a save in progress, a remainder carried between battles) with
   `PORT_STATE_VAR` (`<psxstack/savestate.h>`), in a fixed order; the same function saves and loads. The mods' options

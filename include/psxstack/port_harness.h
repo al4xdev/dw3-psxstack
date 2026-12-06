@@ -85,8 +85,8 @@ extern int port_window; /* a window is open: pump.c paces the vsyncs to real tim
  * never paced). port_pace_set starts the schedule over when the pace changes (fast-forward and back). */
 extern long port_rate;
 void port_pace_set(long fps);
-/* mods.c: a game mod asks for fast-forward (skip_dialogues' fast_forward_waits while a cutscene runs): on or off,
- * with fast_forward's speed and mute. */
+/* mods.c: a game mod asks for fast-forward (skip_dialogues' fast_forward_waits while a cutscene runs): 0 off, 1 on with
+ * fast_forward's speed and mute, 2 unlimited and muted whatever the mod's options (a game's own loads). */
 void port_fast_forward_request(int on);
 /* video.c: widescreen (GAME_CONTRACT.md "4. The adapter units", the mods; render_gpu_wide.c). A game mod that widens
  * some scenes calls port_video_widescreen_enable from its start (before the window opens: with the GPU renderer a new
