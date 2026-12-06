@@ -96,9 +96,13 @@ static u32 log_ordinal;
 static PsyqShadowStats log_frame;
 static int log_decided;
 
+/* Near addresses to near slots: a primitive's vertex words, and the primitives of one packet buffer, are written and
+ * then read in address order, so the probes stay in a few cache lines; a multiplicative hash scattered them over the
+ * 1 MiB table, a cache miss each (20% of the battle's frame rate on one core of a small cache). What is found does not
+ * depend on the hash, and the probes stay short: the buffers repeat at most every 128 KiB of addresses. */
 static unsigned hash_ptr(const void *p) {
     uintptr_t v = (uintptr_t)p >> 2;
-    return (unsigned)(((u64)v * 0x9E3779B97F4A7C15ull) >> (64 - ADDR_BITS));
+    return (unsigned)((v ^ (v >> ADDR_BITS)) & (ADDR_SIZE - 1));
 }
 
 static unsigned hash_word(u32 w) {
