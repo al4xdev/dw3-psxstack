@@ -179,7 +179,7 @@ live in the settings file, never in the manifest.
 | `version` | no | A string |
 | `description` | no | Shown on the mod's page |
 | `kind` | yes | `builtin` (code in the game, from the game's build) or `data` (files: "Data mods") |
-| `textures` | data mods | `{ "dir": "textures", "filter": "linear" }`, both optional: the mod is a texture pack (RUNTIME.md "Texture packs"), its PNGs under `dir`, filtered `linear` or `nearest` |
+| `textures` | no | `{ "dir": "textures", "filter": "linear" }`, both optional: the mod is a texture pack (RUNTIME.md "Texture packs"), its PNGs under `dir`, filtered `linear` or `nearest`. A data mod's other keys are the game's own data ("Data mods") |
 | `requires_port` | no | Integer: the stack's mod interface the mod needs (`PSXSTACK_API`, GAME_CONTRACT.md "Compatibility and versions"; 1 now) |
 | `options` | no | A list of options |
 | `presets` | no | A list of presets: `{ "id", "name", "description" (optional), "values": { "<option id>": value } }`. The launcher shows a button per preset (pressed while all its values are in place) that sets those values; the game never sees a preset, only the values |
