@@ -55,6 +55,13 @@ void *game_state_host(uint32_t addr, int size);
 int game_mod_count(void);
 PortMod *game_mods(void);
 
+/* A data mod's own data (docs/LAUNCHER.md "Data mods"): at start, each enabled data mod in priority order (the first
+ * wins), with its directory and its parsed mod.json, for what the runtime does not read itself (anything but
+ * "textures"). Returns 1 when the game used something of it, else 0 (the runtime logs a mod nothing used). Default:
+ * 0. The SDL build only, as every data mod. */
+struct PortJson;
+int game_data_mod(const char *id, const char *dir, const struct PortJson *manifest);
+
 /* ---- Save states (savestate.h, docs/PORT.md "Save states"): the adapter's own state that lives across vsyncs and is
  * not in the game's sections (its mods' statics), named with port_state_bytes / PORT_STATE_VAR in a fixed order, both
  * directions in one function. Default: nothing. */

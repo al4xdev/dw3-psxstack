@@ -485,8 +485,8 @@ static void test_mods(const std::string &root) {
     check(find("broken") != nullptr && !find("broken")->error.empty(), "a manifest that is not JSON is listed, unusable");
     check(find("elsewhere") != nullptr && find("elsewhere")->error.find("directory") != std::string::npos,
           "an id that is not its directory's name");
-    check(find("textures") != nullptr && find("textures")->error.find("textures") != std::string::npos,
-          "a data mod without \"textures\": unusable");
+    check(find("textures") != nullptr && find("textures")->error.empty() && !find("textures")->textures,
+          "a data mod without \"textures\": the game's own data, usable");
 
     // The settings directory's mods/ (docs/LAUNCHER.md "Data mods"): data mods only; their order (mod_order).
     const std::string user = path_join(root, "usermods");

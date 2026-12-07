@@ -306,12 +306,15 @@ ModManifest mod_manifest_load(const std::string &dir) {
         m.presets.push_back(p);
     }
     if (m.kind == "data") {
-        // A data mod (docs/LAUNCHER.md "Data mods"): files, no options; "textures" is the only kind of data so far.
+        // A data mod (docs/LAUNCHER.md "Data mods"): files, no options. "textures" (a texture pack) is the stack's;
+        // anything else is the game's own data (game_data_mod), which the launcher cannot check: the game logs it.
         const Json *tex = j.find("textures");
         if (!m.options.empty() || !m.presets.empty()) {
             m.error = "mod.json: a data mod has no options or presets";
-        } else if (tex == nullptr || !tex->is_object()) {
-            m.error = "mod.json: textures: expected an object (a data mod is a texture pack so far)";
+        } else if (tex == nullptr) {
+            m.textures = false;
+        } else if (!tex->is_object()) {
+            m.error = "mod.json: textures: expected an object";
         } else if (!get_string(*tex, "dir", false, &m.textures_dir, &err, "textures.") ||
                    !get_string(*tex, "filter", false, &m.textures_filter, &err, "textures.")) {
             m.error = "mod.json: " + err;

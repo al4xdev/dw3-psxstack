@@ -73,6 +73,13 @@ WEAK PortMod *game_mods(void) {
     return NULL;
 }
 
+WEAK int game_data_mod(const char *id, const char *dir, const struct PortJson *manifest) {
+    (void)id;
+    (void)dir;
+    (void)manifest;
+    return 0;
+}
+
 WEAK void game_savestate(struct PortState *s) {
     (void)s;
 }

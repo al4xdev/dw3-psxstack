@@ -32,24 +32,18 @@ typedef struct {
 static DataMod data_mods[MAX_DATA_MODS];
 static int data_mod_count;
 
-static SDL_EnumerationResult SDLCALL data_mod_found(void *userdata, const char *dirname, const char *fname) {
-    char path[1200], err[256];
+/* A mod.json, parsed; NULL when there is none (`*missing` set) or it is unreadable or bad (logged). */
+static PortJson *data_mod_manifest(const char *path, int *missing) {
+    char err[256];
     FILE *f;
     long size;
     char *text;
     PortJson *root;
-    const PortJson *v;
-    const char *why = NULL;
-    DataMod *m;
-    (void)userdata;
 
-    if (data_mod_count == MAX_DATA_MODS) {
-        port_log("mods: more than %d data mods in %s; %s and later ones ignored", MAX_DATA_MODS, dirname, fname);
-        return SDL_ENUM_SUCCESS;
-    }
-    snprintf(path, sizeof(path), "%s%s/mod.json", dirname, fname);
+    *missing = 0;
     if ((f = fopen(path, "rb")) == NULL) {
-        return SDL_ENUM_CONTINUE; /* not a mod's directory */
+        *missing = 1;
+        return NULL;
     }
     fseek(f, 0, SEEK_END);
     size = ftell(f);
@@ -59,14 +53,32 @@ static SDL_EnumerationResult SDLCALL data_mod_found(void *userdata, const char *
         fclose(f);
         free(text);
         port_log("mods: %s: unreadable; ignored", path);
-        return SDL_ENUM_CONTINUE;
+        return NULL;
     }
     fclose(f);
     root = port_json_parse(text, (size_t)size, err, sizeof(err));
     free(text);
     if (root == NULL) {
         port_log("mods: %s: %s; ignored", path, err);
-        return SDL_ENUM_CONTINUE;
+    }
+    return root;
+}
+
+static SDL_EnumerationResult SDLCALL data_mod_found(void *userdata, const char *dirname, const char *fname) {
+    char path[1200];
+    PortJson *root;
+    const PortJson *v;
+    const char *why = NULL;
+    DataMod *m;
+    int missing, i, bundled = userdata != NULL;
+
+    if (data_mod_count == MAX_DATA_MODS) {
+        port_log("mods: more than %d data mods in %s; %s and later ones ignored", MAX_DATA_MODS, dirname, fname);
+        return SDL_ENUM_SUCCESS;
+    }
+    snprintf(path, sizeof(path), "%s%s/mod.json", dirname, fname);
+    if ((root = data_mod_manifest(path, &missing)) == NULL) {
+        return SDL_ENUM_CONTINUE; /* not a mod's directory, or a bad manifest (logged) */
     }
     if ((v = port_json_get(root, "schema")) == NULL || v->type != PORT_JSON_NUMBER || v->number != 1) {
         why = "not schema 1";
@@ -75,10 +87,19 @@ static SDL_EnumerationResult SDLCALL data_mod_found(void *userdata, const char *
     } else if (strlen(fname) >= sizeof(data_mods[0].id)) {
         why = "its id is too long";
     } else if ((v = port_json_get(root, "kind")) == NULL || v->type != PORT_JSON_STRING || strcmp(v->string, "data")) {
+        if (bundled) { /* the game's own mods/ holds its built-in mods' manifests too: not data mods, not an error */
+            port_json_free(root);
+            return SDL_ENUM_CONTINUE;
+        }
         why = "not a data mod (a built-in mod comes with the game)";
     } else if ((v = port_json_get(root, "requires_port")) != NULL &&
                (v->type != PORT_JSON_NUMBER || v->number > PSXSTACK_API)) {
         why = "it needs a newer game (requires_port)";
+    }
+    for (i = 0; why == NULL && i < data_mod_count; i++) {
+        if (strcmp(data_mods[i].id, fname) == 0) {
+            why = "a data mod that comes with the game has this id";
+        }
     }
     if (why != NULL) {
         port_log("mods: %s: %s; ignored", path, why);
@@ -101,6 +122,24 @@ static SDL_EnumerationResult SDLCALL data_mod_found(void *userdata, const char *
 static int data_mod_compare(const void *a, const void *b) {
     const DataMod *x = a, *y = b;
     return x->rank != y->rank ? (x->rank < y->rank ? -1 : 1) : strcmp(x->id, y->id);
+}
+
+/* The data mods that come with the game: mods/ beside the executable, where its built-in mods' manifests sit too
+ * (skipped quietly). Scanned before --mods-dir's, so a user's data mod cannot take a bundled one's id. */
+int port_mods_data_scan_bundled(void) {
+    char dir[1200];
+    const char *base = SDL_GetBasePath();
+    int before = data_mod_count;
+
+    if (base == NULL || snprintf(dir, sizeof(dir), "%smods", base) >= (int)sizeof(dir) ||
+        !SDL_EnumerateDirectory(dir, data_mod_found, (void *)1)) {
+        return 0;
+    }
+    if (data_mod_count > before) {
+        port_log("mods: %s: %d data mod%s that come%s with the game", dir, data_mod_count - before,
+                 data_mod_count - before == 1 ? "" : "s", data_mod_count - before == 1 ? "s" : "");
+    }
+    return 1;
 }
 
 int port_mods_data_scan(const char *dir) {
@@ -153,14 +192,32 @@ void port_mods_data_start(int active) {
         if (!m->enabled || !active) {
             continue;
         }
-        if (!m->textures) {
-            port_log("mods: %s: nothing this game can use (only \"textures\" data mods so far); ignored", m->id);
-        } else if (!port_video_texture_pack(m->dir)) {
-            port_log("mods: %s: not loaded", m->id);
+        char path[1200];
+        PortJson *root;
+        int used = 0, missing;
+
+        if (m->textures) {
+            used = 1;
+            if (!port_video_texture_pack(m->dir)) {
+                port_log("mods: %s: not loaded", m->id);
+            }
+        }
+        /* the rest of its manifest is the game's: data the runtime does not know (game.h game_data_mod) */
+        snprintf(path, sizeof(path), "%s/mod.json", m->dir);
+        if ((root = data_mod_manifest(path, &missing)) != NULL) {
+            used |= game_data_mod(m->id, m->dir, root);
+            port_json_free(root);
+        }
+        if (!used) {
+            port_log("mods: %s: nothing this game can use; ignored", m->id);
         }
     }
 }
 #else
+int port_mods_data_scan_bundled(void) {
+    return 0;
+}
+
 int port_mods_data_scan(const char *dir) {
     (void)dir;
     return 0;

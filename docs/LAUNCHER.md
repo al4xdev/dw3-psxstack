@@ -222,12 +222,17 @@ unknown `kind`, a data mod with options or without `textures`) is listed with th
 ## Data mods
 
 A data mod is files, no code: `<settings dir>/mods/<mod id>/mod.json` with `"kind": "data"` and the files it names. The
-only kind of data so far is `textures`, a texture pack (RUNTIME.md "Texture packs"; drawn by the hardware renderer).
+stack reads one kind of data itself, `textures`, a texture pack (RUNTIME.md "Texture packs"; drawn by the hardware
+renderer); any other key is the game's, handed to it with the mod's directory (`game_data_mod`, GAME_CONTRACT.md "4. The
+adapter units"), and documented by the game. One mod may hold both.
 - **The launcher** lists them on the Mods screen below the built-in mods, in their priority order, each with its
   on/off switch and, on its page, **Earlier**/**Later** (priority) and its directory. A built-in manifest there, an id a
   built-in mod has, or a data mod with options is listed as unusable.
-- **The game** finds them through `--mods-dir DIR` (the launcher passes `<settings dir>/mods`; the game never looks for
-  a directory itself) and reads each `DIR/<mod id>/mod.json`: schema 1, the id its directory's name, `kind` `data`,
+- **A game may ship data mods**: `mods/<mod id>/` beside the executable, among its built-in mods' manifests. The game
+  finds those itself (the built-in manifests there are skipped), before `--mods-dir`'s, and a user's data mod cannot
+  take one's id; the launcher lists them with the others. Off until the settings switch one on, as every data mod.
+- **The game** finds the user's through `--mods-dir DIR` (the launcher passes `<settings dir>/mods`; the game looks
+  for no other directory) and reads each `DIR/<mod id>/mod.json`: schema 1, the id its directory's name, `kind` `data`,
   `requires_port` at most its API; others are logged and skipped. The settings switch one on as a built-in mod
   (`mods.<mod id>.enabled`; an unknown id is not logged for a data mod found there) and `mod_order` orders them, the
   first winning where two replace the same texture; those it does not name come after, by id. Packs given with

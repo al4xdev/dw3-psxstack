@@ -135,6 +135,10 @@ C the game compiles into the port alongside the runtime. It implements:
   `port_fast_forward_request()` lets a game mod ask for
   fast-forward (1: at fast_forward's speed, muted if its option says so; 2: unlimited and muted, for the game's own
   loads).
+- **Data mods' own data:** `game_data_mod(id, dir, manifest)` (optional; default: uses nothing) receives each enabled
+  data mod at start, in priority order, with its directory and parsed `mod.json` (docs/LAUNCHER.md "Data mods"), for
+  data the stack does not read itself: anything but `textures`, under a key the game names and documents. It returns
+  1 when it used something; a data mod nothing used is logged.
 - **Save states:** `game_savestate(PortState *s)` names the adapter's own state that lives across vsyncs outside the
   game's sections (its mods' statics: a save in progress, a remainder carried between battles) with
   `PORT_STATE_VAR` (`<psxstack/savestate.h>`), in a fixed order; the same function saves and loads. The mods' options

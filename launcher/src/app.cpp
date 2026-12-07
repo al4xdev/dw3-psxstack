@@ -1149,9 +1149,13 @@ void App::draw_data_mod(const ModManifest &m, ModValues &values) {
     const std::vector<std::string> order = values.data_order(ids);
     const size_t at = (size_t)(std::find(order.begin(), order.end(), m.id) - order.begin());
     ImGui::Spacing();
-    ImGui::TextWrapped("A texture pack: the PNGs in %s/ replace the game's textures (%s filtering). Only the GPU "
-                       "renderer (Video) draws them.",
-                       m.textures_dir.c_str(), m.textures_filter.c_str());
+    if (m.textures) {
+        ImGui::TextWrapped("A texture pack: the PNGs in %s/ replace the game's textures (%s filtering). Only the GPU "
+                           "renderer (Video) draws them.",
+                           m.textures_dir.c_str(), m.textures_filter.c_str());
+    } else {
+        ImGui::TextWrapped("Data the game reads itself (its description says what it changes).");
+    }
     ImGui::AlignTextToFramePadding();
     ImGui::Text("Priority %zu of %zu", at + 1, order.size());
     ImGui::SetItemTooltip("Where two data mods replace the same texture, the earlier one wins.");

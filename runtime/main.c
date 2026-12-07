@@ -538,6 +538,9 @@ int main(int argc, char **argv) {
         fprintf(stderr, "port: --mods-dir: this build has no data mods: configure with -DPSXSTACK_SDL=ON\n");
         return 64;
     }
+    if (port_video_available()) {
+        port_mods_data_scan_bundled(); /* the game's own data mods first: before --mods-dir's and the settings */
+    }
     if (mods_dir != NULL) {
         port_mods_data_scan(mods_dir); /* before the settings' mods, which then know the data mods' ids */
     }
