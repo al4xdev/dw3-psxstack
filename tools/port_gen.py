@@ -576,8 +576,8 @@ def cmd_tables(args):
         out += ["#if defined(__ELF__) && defined(__clang__)", "__asm__("]
         for o, _ in tables:
             sn = section_name(o["name"])
-            out.append(f'    ".section {args.id}_data_{sn},\\"aw\\",@progbits\\n"')
-            out.append(f'    ".section {args.id}_bss_{sn},\\"aw\\",@nobits\\n"')
+            out.append(f'    ".section {args.id}_data_{sn},\\"aw\\",%progbits\\n"')
+            out.append(f'    ".section {args.id}_bss_{sn},\\"aw\\",%nobits\\n"')
         out += [");", "#endif", ""]
     for o, _ in tables:
         syms = [bracket_symbol(args.id, o["name"], k, w) for k in ("data", "bss") for w in ("start", "stop")]
