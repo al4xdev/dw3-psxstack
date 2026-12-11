@@ -574,10 +574,12 @@ def cmd_tables(args):
     out.append("")
     if tables:
         out += ["#if defined(__ELF__) && defined(__clang__)", "__asm__("]
+        section_type = "%progbits" if args.arm_elf_sections else "@progbits"
+        bss_type = "%nobits" if args.arm_elf_sections else "@nobits"
         for o, _ in tables:
             sn = section_name(o["name"])
-            out.append(f'    ".section {args.id}_data_{sn},\\"aw\\",@progbits\\n"')
-            out.append(f'    ".section {args.id}_bss_{sn},\\"aw\\",@nobits\\n"')
+            out.append(f'    ".section {args.id}_data_{sn},\\"aw\\",{section_type}\\n"')
+            out.append(f'    ".section {args.id}_bss_{sn},\\"aw\\",{bss_type}\\n"')
         out += [");", "#endif", ""]
     for o, _ in tables:
         syms = [bracket_symbol(args.id, o["name"], k, w) for k in ("data", "bss") for w in ("start", "stop")]
@@ -796,6 +798,8 @@ def main():
     p.add_argument("--objects", required=True, help="a file listing the game's objects (one per line or ;-separated)")
     p.add_argument("--out", required=True)
     p.add_argument("--report", action="store_true", help="list every skipped function")
+    p.add_argument("--arm-elf-sections", action="store_true",
+                   help="use ARM ELF section type syntax (%progbits/%nobits)")
     p.set_defaults(fn=cmd_tables)
     p = sub.add_parser("state", help="the EXE's function and data tables for the game-state probes (needs the objects)")
     p.add_argument("--units", required=True)

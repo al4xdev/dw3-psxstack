@@ -256,8 +256,12 @@ function(psxstack_add_game target)
     if(G_TAG_SITES)
         set(_tag --tag-sites "${G_TAG_SITES}")
     endif()
+    set(_port_gen_section_args "")
+    if(CMAKE_ANDROID_ARCH_ABI STREQUAL "armeabi-v7a")
+        list(APPEND _port_gen_section_args --arm-elf-sections)
+    endif()
     add_custom_command(OUTPUT "${GEN}/overlay_tables.c"
-                       COMMAND "${_psx_python}" "${PSXSTACK_PORT_GEN}" tables --id "${ID}" --units "${UNITS_FILE}"
+                       COMMAND "${_psx_python}" "${PSXSTACK_PORT_GEN}" tables --id "${ID}" ${_port_gen_section_args} --units "${UNITS_FILE}"
                                --overlays "${G_OVERLAYS}" ${_tag} --nm "${CMAKE_NM}"
                                --objects "${GEN}/game_objects.rsp" --out "${GEN}/overlay_tables.c"
                        DEPENDS $<TARGET_OBJECTS:${game_lib}> "${PSXSTACK_PORT_GEN}" "${G_OVERLAYS}" ${G_TAG_SITES}
