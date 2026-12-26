@@ -363,6 +363,18 @@ function(psxstack_add_game target)
         target_link_options(${target} PRIVATE "-Wl,--unresolved-symbols=ignore-all")
     endif()
     target_link_libraries(${target} PRIVATE m)
+    if(NOT TARGET chdr-static)
+        set(_saved_shared ${BUILD_SHARED_LIBS})
+        set(BUILD_SHARED_LIBS OFF)
+        set(CHDR_WANT_TESTS OFF CACHE BOOL "" FORCE)
+        set(CHDR_WANT_RAW_DATA_SECTOR ON CACHE BOOL "" FORCE)
+        set(CHDR_WANT_SUBCODE ON CACHE BOOL "" FORCE)
+        set(WITH_SYSTEM_ZLIB OFF CACHE BOOL "" FORCE)
+        set(WITH_SYSTEM_ZSTD OFF CACHE BOOL "" FORCE)
+        add_subdirectory("${PSXSTACK_ROOT}/third_party/libchdr" "${CMAKE_BINARY_DIR}/libchdr" EXCLUDE_FROM_ALL)
+        set(BUILD_SHARED_LIBS ${_saved_shared})
+    endif()
+    target_link_libraries(${target} PRIVATE chdr-static)
     # Windows: a GUI-subsystem executable (no console window behind the game when the launcher starts it) with the
     # manifest resource (windows/: the UTF-8 code page for the narrow fopen paths, long paths, per-monitor DPI
     # awareness), configured from the game's id and compiled by the toolchain's windres.

@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "disc_chd.h"
 #include "platform.h"
 #include "port_harness.h"
 #include "port_runtime.h"
@@ -33,10 +34,14 @@
 #define DISC_PATH_MAX 4096
 
 #define DISC_RAW_SECTOR 2352
+#define DISC_ISO_SECTOR 2048
+
+enum { DISC_FMT_RAW = 0, DISC_FMT_CHD = 1, DISC_FMT_ECM = 2, DISC_FMT_ARCHIVE = 3, DISC_FMT_PBP = 4 };
 
 static const PsxstackGameDisc disc_accepted[] = PSXSTACK_GAME_DISCS;
 static const PsxstackGameDisc *disc_matched; /* the accepted disc the BIN hashed to; the first one when unchecked */
 static int disc_fd = -1;
+static PortDiscChd *disc_chd;
 static unsigned disc_sectors;
 
 /* The accepted disc with this digest (40 hex digits), or NULL. */
@@ -53,6 +58,9 @@ static const PsxstackGameDisc *disc_find(const char *hex) {
 static int disc_read(unsigned lba, u8 *sector) {
     long long n;
 
+    if (disc_chd != NULL) {
+        return disc_chd_read(disc_chd, lba, sector);
+    }
     if (lba >= disc_sectors) {
         return 0;
     }
@@ -63,7 +71,7 @@ static int disc_read(unsigned lba, u8 *sector) {
 int port_disc_read_user(unsigned lba, void *out) {
     u8 sector[DISC_RAW_SECTOR];
 
-    if (disc_fd < 0 || !disc_read(lba, sector)) {
+    if ((disc_fd < 0 && disc_chd == NULL) || !disc_read(lba, sector)) {
         return 0;
     }
     memcpy(out, sector + 24, 2048); /* MODE2/2352: sync (12), header (4), subheader (8), then the user data */
@@ -279,9 +287,254 @@ static int disc_ends_with_nocase(const char *s, const char *suffix) {
     return 1;
 }
 
+static int disc_detect_format(const char *path, int fd) {
+    u8 magic[8];
+    long long n;
+
+    memset(magic, 0, sizeof(magic));
+    n = port_file_pread(fd, magic, sizeof(magic), 0);
+    if (n >= 8 && memcmp(magic, "MComprHD", 8) == 0) {
+        return DISC_FMT_CHD;
+    }
+    if (n >= 4 && memcmp(magic, "ECM\0", 4) == 0) {
+        return DISC_FMT_ECM;
+    }
+    if (n >= 4 && memcmp(magic, "\0PBP", 4) == 0) {
+        return DISC_FMT_PBP;
+    }
+    if ((n >= 4 && magic[0] == 'P' && magic[1] == 'K' && magic[2] == 3 && magic[3] == 4) ||
+        (n >= 6 && magic[0] == '7' && magic[1] == 'z' && magic[2] == 0xBC && magic[3] == 0xAF &&
+         magic[4] == 0x27 && magic[5] == 0x1C) ||
+        (n >= 4 && memcmp(magic, "Rar!", 4) == 0)) {
+        return DISC_FMT_ARCHIVE;
+    }
+    if (disc_ends_with_nocase(path, ".chd")) {
+        return DISC_FMT_CHD;
+    }
+    if (disc_ends_with_nocase(path, ".ecm")) {
+        return DISC_FMT_ECM;
+    }
+    if (disc_ends_with_nocase(path, ".pbp")) {
+        return DISC_FMT_PBP;
+    }
+    if (disc_ends_with_nocase(path, ".zip") || disc_ends_with_nocase(path, ".7z") ||
+        disc_ends_with_nocase(path, ".rar")) {
+        return DISC_FMT_ARCHIVE;
+    }
+    return DISC_FMT_RAW;
+}
+
+static void disc_format_expected(char *out, size_t out_size) {
+    int i, n = 0;
+    for (i = 0; i < PSXSTACK_GAME_DISC_COUNT; i++) {
+        n += snprintf(out + n, out_size - (size_t)n, "%s%s (%s)", i ? ", " : "",
+                      disc_accepted[i].sha1, disc_accepted[i].label);
+    }
+}
+
+static void disc_check_sha1_chd(const char *path, const PortFileInfo *st) {
+    char canon[DISC_PATH_MAX], key[DISC_PATH_MAX + 96], hex[41], err[256];
+
+    if (!port_path_canonical(path, canon, sizeof(canon))) {
+        snprintf(canon, sizeof(canon), "%s", path);
+    }
+    disc_stamp_key(st, canon, key, sizeof(key));
+    if (disc_stamp_hit(key)) {
+        return;
+    }
+    if (!disc_chd_hash_sha1(disc_chd, hex, err, sizeof(err))) {
+        port_fatal("disc: reading %s: %s", path, err);
+    }
+    disc_matched = disc_find(hex);
+    if (disc_matched == NULL) {
+        char expected[PSXSTACK_GAME_DISC_COUNT * 96];
+        disc_format_expected(expected, sizeof(expected));
+        port_fatal("disc: %s is not an accepted " PSXSTACK_GAME_TITLE " disc: SHA-1 %s, expected %s "
+                   "(--no-disc-check runs it anyway)",
+                   path, hex, expected);
+    }
+    disc_stamp_write(key);
+}
+
+static int disc_parse_cue_try(const char *cue, char *out, size_t out_size, char *err, size_t err_size) {
+    FILE *f = fopen(cue, "rb");
+    char line[1024];
+    int found = 0;
+
+    if (f == NULL) {
+        snprintf(err, err_size, "cannot open %s: %s", cue, strerror(errno));
+        return 0;
+    }
+    while (fgets(line, sizeof(line), f) != NULL) {
+        char *p = line, *name, *end;
+
+        while (*p == ' ' || *p == '\t') {
+            p++;
+        }
+        if (found || strncmp(p, "FILE", 4) != 0 || (p[4] != ' ' && p[4] != '\t')) {
+            continue;
+        }
+        p += 5;
+        while (*p == ' ' || *p == '\t') {
+            p++;
+        }
+        if (*p == '"') {
+            name = p + 1;
+            end = strchr(name, '"');
+        } else {
+            name = p;
+            end = strpbrk(name, " \t\r\n");
+        }
+        if (end == NULL || end == name) {
+            fclose(f);
+            snprintf(err, err_size, "cannot read the FILE line in %s", cue);
+            return 0;
+        }
+        *end = '\0';
+        if (port_path_is_absolute(name)) {
+            snprintf(out, out_size, "%s", name);
+        } else {
+            const char *slash = port_path_last_sep(cue);
+            int dir_len = slash != NULL ? (int)(slash - cue) + 1 : 0;
+
+            snprintf(out, out_size, "%.*s%s", dir_len, cue, name);
+        }
+        found = 1;
+    }
+    fclose(f);
+    if (!found) {
+        snprintf(err, err_size, "no FILE line in %s", cue);
+        return 0;
+    }
+    return 1;
+}
+
+int port_disc_verify(const char *path, char *err, size_t err_size) {
+    char bin[DISC_PATH_MAX], canon[DISC_PATH_MAX], key[DISC_PATH_MAX + 96], hex[41];
+    PortFileInfo st;
+    int fd, fmt;
+
+    if (err != NULL && err_size > 0) {
+        err[0] = '\0';
+    }
+    if (disc_ends_with_nocase(path, ".cue")) {
+        if (!disc_parse_cue_try(path, bin, sizeof(bin), err, err_size)) {
+            return PORT_DISC_BAD_FILE;
+        }
+    } else {
+        snprintf(bin, sizeof(bin), "%s", path);
+    }
+    fd = port_file_open_read(bin);
+    if (fd < 0) {
+        if (err != NULL && err_size > 0) {
+            snprintf(err, err_size, "cannot open %s: %s", bin, strerror(errno));
+        }
+        return PORT_DISC_BAD_FILE;
+    }
+    if (port_file_info(fd, &st) != 0 || !st.is_regular) {
+        port_file_close(fd);
+        if (err != NULL && err_size > 0) {
+            snprintf(err, err_size, "%s is not a regular file", bin);
+        }
+        return PORT_DISC_BAD_FILE;
+    }
+    fmt = disc_detect_format(bin, fd);
+    if (fmt == DISC_FMT_ARCHIVE) {
+        port_file_close(fd);
+        return PORT_DISC_BAD_ARCHIVE;
+    }
+    if (fmt == DISC_FMT_PBP) {
+        port_file_close(fd);
+        return PORT_DISC_BAD_PBP;
+    }
+    if (fmt == DISC_FMT_ECM) {
+        port_file_close(fd);
+        return PORT_DISC_NEEDS_UNECM;
+    }
+    if (!port_path_canonical(bin, canon, sizeof(canon))) {
+        snprintf(canon, sizeof(canon), "%s", bin);
+    }
+    disc_stamp_key(&st, canon, key, sizeof(key));
+    if (fmt == DISC_FMT_CHD) {
+        PortDiscChd *chd;
+        char cerr[256];
+
+        port_file_close(fd);
+        if (disc_stamp_hit(key)) {
+            return PORT_DISC_OK;
+        }
+        chd = disc_chd_open(bin, cerr, sizeof(cerr));
+        if (chd == NULL) {
+            if (err != NULL && err_size > 0) {
+                snprintf(err, err_size, "%s", cerr);
+            }
+            return PORT_DISC_BAD_IMAGE;
+        }
+        if (!disc_chd_hash_sha1(chd, hex, cerr, sizeof(cerr))) {
+            disc_chd_close(chd);
+            if (err != NULL && err_size > 0) {
+                snprintf(err, err_size, "%s", cerr);
+            }
+            return PORT_DISC_BAD_FILE;
+        }
+        disc_chd_close(chd);
+        disc_matched = disc_find(hex);
+        if (disc_matched != NULL) {
+            disc_stamp_write(key);
+            return PORT_DISC_OK;
+        }
+        return PORT_DISC_BAD_IMAGE;
+    }
+    if (st.size >= 100LL * 1024 * 1024 && (st.size % DISC_RAW_SECTOR) != 0 && (st.size % DISC_ISO_SECTOR) == 0) {
+        port_file_close(fd);
+        return PORT_DISC_BAD_ISO2048;
+    }
+    if (st.size < 100LL * 1024 * 1024 || (st.size % DISC_RAW_SECTOR) != 0) {
+        port_file_close(fd);
+        return PORT_DISC_BAD_IMAGE;
+    }
+    if (disc_stamp_hit(key)) {
+        port_file_close(fd);
+        return PORT_DISC_OK;
+    }
+    {
+        static u8 buf[DISC_RAW_SECTOR * 256];
+        uint8_t digest[20];
+        PortSha1 c;
+        long long pos = 0;
+
+        port_sha1_init(&c);
+        for (;;) {
+            long long n = port_file_pread(fd, buf, sizeof(buf), pos);
+            if (n < 0) {
+                port_file_close(fd);
+                if (err != NULL && err_size > 0) {
+                    snprintf(err, err_size, "cannot read %s: %s", bin, strerror(errno));
+                }
+                return PORT_DISC_BAD_FILE;
+            }
+            if (n == 0) {
+                break;
+            }
+            port_sha1_update(&c, buf, (size_t)n);
+            pos += n;
+        }
+        port_file_close(fd);
+        port_sha1_final(&c, digest);
+        port_sha1_hex(digest, hex);
+        disc_matched = disc_find(hex);
+        if (disc_matched != NULL) {
+            disc_stamp_write(key);
+            return PORT_DISC_OK;
+        }
+        return PORT_DISC_BAD_IMAGE;
+    }
+}
+
 void port_disc_open(const char *path, int check_sha1) {
     char bin[DISC_PATH_MAX];
     PortFileInfo st;
+    int fmt;
 
     if (disc_ends_with_nocase(path, ".cue")) {
         disc_parse_cue(path, bin, sizeof(bin));
@@ -294,6 +547,40 @@ void port_disc_open(const char *path, int check_sha1) {
     }
     if (port_file_info(disc_fd, &st) != 0 || !st.is_regular) {
         port_fatal("disc: %s is not a regular file", bin);
+    }
+    fmt = disc_detect_format(bin, disc_fd);
+    if (fmt == DISC_FMT_ARCHIVE) {
+        port_fatal("disc: archive: %s is a compressed archive (.zip/.7z/.rar); extract the disc image first", bin);
+    }
+    if (fmt == DISC_FMT_PBP) {
+        port_fatal("disc: pbp: %s is a PSP EBOOT (.pbp), which is not supported; use .bin/.cue or .chd", bin);
+    }
+    if (fmt == DISC_FMT_ECM) {
+        port_fatal("disc: ecm: %s is ECM-compressed; decompress it to .bin first", bin);
+    }
+    if (fmt == DISC_FMT_CHD) {
+        char err[256];
+
+        port_file_close(disc_fd);
+        disc_fd = -1;
+        disc_chd = disc_chd_open(bin, err, sizeof(err));
+        if (disc_chd == NULL) {
+            port_fatal("disc: %s is not an accepted " PSXSTACK_GAME_TITLE " disc: %s", bin, err);
+        }
+        disc_sectors = disc_chd_sectors(disc_chd);
+        if (check_sha1) {
+            disc_check_sha1_chd(bin, &st);
+            port_log("disc: %s (CHD): %u sectors, SHA-1 %s (%s)", bin, disc_sectors, disc_matched->sha1,
+                     disc_matched->label);
+        } else {
+            port_log("disc: %s (CHD): %u sectors, SHA-1 not checked (--no-disc-check)", bin, disc_sectors);
+        }
+        psyq_cd_set_reader(disc_read);
+        return;
+    }
+    if (st.size >= 100LL * 1024 * 1024 && (st.size % DISC_RAW_SECTOR) != 0 && (st.size % DISC_ISO_SECTOR) == 0) {
+        port_fatal("disc: iso2048: %s is a 2048-byte/sector ISO (missing XA audio/FMV headers); use .bin/.cue or .chd",
+                   bin);
     }
     if (st.size % DISC_RAW_SECTOR != 0) {
         port_log("disc: warning: %s: %lld bytes is not a whole number of 2352-byte sectors", bin, st.size);

@@ -17,7 +17,18 @@
  * (raw 2352-byte sectors, MODE2/2352). With `check_sha1`, the whole BIN's SHA-1 must be the unpatched EU disc's
  * (457cb233..., scripts/setup.sh DISC_SHA1): anything else is fatal. Registers the reader with psyq_cd_set_reader.
  * port_disc_set_speed: "instant" or "realistic" (the default: the drive's double speed, seek time); 0 = unknown. */
+enum {
+    PORT_DISC_OK = 0,
+    PORT_DISC_BAD_IMAGE = 1,
+    PORT_DISC_BAD_FILE = 2,
+    PORT_DISC_BAD_ARCHIVE = 3,
+    PORT_DISC_BAD_PBP = 4,
+    PORT_DISC_BAD_ISO2048 = 5,
+    PORT_DISC_NEEDS_UNECM = 6
+};
+
 void port_disc_open(const char *path, int check_sha1);
+int port_disc_verify(const char *path, char *err, size_t err_size);
 int port_disc_set_speed(const char *speed);
 /* disc.c: the fast_loading mod's speed-up of the data reads (psyq_cd_set_data_speed): `multiple` times the drive's
  * rate, 0 = instant, 1 = back to port_disc_set_speed's timing. Movies and XA reads are not affected. */
