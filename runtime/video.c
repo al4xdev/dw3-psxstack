@@ -736,6 +736,7 @@ static void video_present(void) {
         int tw, th, grect[4], tr;
         video_dest(ow, oh, &dst);
         SDL_RenderTexture(video_renderer, video_texture, NULL, &dst);
+        render_gpu_ghost_software(video_renderer, &dst, video_w, video_h);
         tw = ow <= 1280 ? ow : 1280;
         th = (int)((long long)oh * tw / ow);
         if (th < 1) {

@@ -45,6 +45,8 @@ void render_gpu_frame(void);
  * rasteriser running) the w x h display at that corner of the target. 0 when the frame could not be submitted
  * (logged once). */
 int render_gpu_present(const u32 *pixels, int w, int h, const int *vram_xy, RenderDestFn dest);
+/* Local Ghost sprites: independent RGBA textures composited over the presented frame. */
+void render_gpu_ghost_software(SDL_Renderer *renderer, const SDL_FRect *game_dst, int game_w, int game_h);
 /* The same present into an offscreen ow x oh target, read back into `out` (ow x oh, 0xFFRRGGBB); dest NULL: the whole
  * target (ow x oh = w x h gives the image itself). 0 on failure. */
 int render_gpu_readback(const u32 *pixels, int w, int h, const int *vram_xy, int ow, int oh, RenderDestFn dest,

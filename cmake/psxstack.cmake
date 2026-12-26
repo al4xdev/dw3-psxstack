@@ -228,6 +228,9 @@ function(psxstack_add_game target)
     set_target_properties(${game_lib} PROPERTIES C_COMPILER_LAUNCHER "${RENAME_LAUNCHER}")
     set_target_properties(${game_lib} PROPERTIES C_STANDARD 99 C_EXTENSIONS ON C_STANDARD_REQUIRED ON)
     target_compile_definitions(${game_lib} PRIVATE ${GAME_DEFINES})
+    if(PSXSTACK_SDL)
+        target_compile_definitions(${game_lib} PRIVATE PSXSTACK_SDL)
+    endif()
     target_include_directories(${game_lib} BEFORE PRIVATE ${GAME_INCLUDES})
     target_compile_options(${game_lib} PRIVATE ${COMMON_FLAGS} -fno-builtin -fno-common -fdata-sections
                            -ffunction-sections -Wall -Wno-pointer-sign -Wno-unused-but-set-variable -Wno-unused-variable

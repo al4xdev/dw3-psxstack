@@ -10,6 +10,8 @@
 #include "present_frag_spv.h"
 #include "present_vert_spv.h"
 #include "present_vram_frag_spv.h"
+#include "ghost_frag_spv.h"
+#include "ghost_vert_spv.h"
 #include "raster_frag_spv.h"
 #include "raster_vert_spv.h"
 
@@ -17,6 +19,8 @@
 #include "present_frag_dxil.h"
 #include "present_vert_dxil.h"
 #include "present_vram_frag_dxil.h"
+#include "ghost_frag_dxil.h"
+#include "ghost_vert_dxil.h"
 #include "raster_frag_dxil.h"
 #include "raster_vert_dxil.h"
 #endif
