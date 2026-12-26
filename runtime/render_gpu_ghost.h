@@ -3,6 +3,8 @@
 
 #include "port_harness.h"
 
+int render_gpu_active(void);
+const char *render_gpu_describe(void);
 void render_gpu_ghost_begin(void);
 void render_gpu_ghost_set(int slot, const u8 *rgba, int w, int h, int x, int y);
 void render_gpu_ghost_clear(int slot);

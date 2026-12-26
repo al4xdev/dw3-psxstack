@@ -1120,7 +1120,6 @@ static void render_release(void) {
                                              r.mesh_vbuf_upload };
         SDL_GPUGraphicsPipeline *pipes[] = { r.pipe_off, r.pipe_swap, r.pipe_vram_off, r.pipe_vram_swap,
                                              r.pipe_overlay_off, r.pipe_overlay_swap, r.pipe_ghost_off,
-                                             r.pipe_overlay_off, r.pipe_overlay_swap, r.pipe_ghost_off,
                                              r.pipe_raster, r.pipe_raster_depth, r.pipe_mesh3d,
                                              r.pipe_blend[0], r.pipe_blend[1], r.pipe_blend[2], r.pipe_blend[3] };
         SDL_GPUShader *shaders[] = { r.frag, r.vert, r.frag_vram, r.overlay_frag,
