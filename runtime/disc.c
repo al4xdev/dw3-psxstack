@@ -362,7 +362,9 @@ static int disc_parse_cue_try(const char *cue, char *out, size_t out_size, char 
     int found = 0;
 
     if (f == NULL) {
-        snprintf(err, err_size, "cannot open %s: %s", cue, strerror(errno));
+        if (err != NULL && err_size > 0) {
+            snprintf(err, err_size, "cannot open %s: %s", cue, strerror(errno));
+        }
         return 0;
     }
     while (fgets(line, sizeof(line), f) != NULL) {
@@ -387,7 +389,9 @@ static int disc_parse_cue_try(const char *cue, char *out, size_t out_size, char 
         }
         if (end == NULL || end == name) {
             fclose(f);
-            snprintf(err, err_size, "cannot read the FILE line in %s", cue);
+            if (err != NULL && err_size > 0) {
+                snprintf(err, err_size, "cannot read the FILE line in %s", cue);
+            }
             return 0;
         }
         *end = '\0';
@@ -403,16 +407,19 @@ static int disc_parse_cue_try(const char *cue, char *out, size_t out_size, char 
     }
     fclose(f);
     if (!found) {
-        snprintf(err, err_size, "no FILE line in %s", cue);
+        if (err != NULL && err_size > 0) {
+            snprintf(err, err_size, "no FILE line in %s", cue);
+        }
         return 0;
     }
     return 1;
 }
 
 int port_disc_verify(const char *path, char *err, size_t err_size) {
+    const PsxstackGameDisc *saved_matched = disc_matched;
     char bin[DISC_PATH_MAX], canon[DISC_PATH_MAX], key[DISC_PATH_MAX + 96], hex[41];
     PortFileInfo st;
-    int fd, fmt;
+    int fd, fmt, res;
 
     if (err != NULL && err_size > 0) {
         err[0] = '\0';
@@ -455,35 +462,38 @@ int port_disc_verify(const char *path, char *err, size_t err_size) {
         snprintf(canon, sizeof(canon), "%s", bin);
     }
     disc_stamp_key(&st, canon, key, sizeof(key));
+    res = PORT_DISC_BAD_IMAGE;
     if (fmt == DISC_FMT_CHD) {
         PortDiscChd *chd;
         char cerr[256];
 
         port_file_close(fd);
         if (disc_stamp_hit(key)) {
-            return PORT_DISC_OK;
-        }
-        chd = disc_chd_open(bin, cerr, sizeof(cerr));
-        if (chd == NULL) {
-            if (err != NULL && err_size > 0) {
-                snprintf(err, err_size, "%s", cerr);
+            res = PORT_DISC_OK;
+        } else {
+            chd = disc_chd_open(bin, cerr, sizeof(cerr));
+            if (chd == NULL) {
+                if (err != NULL && err_size > 0) {
+                    snprintf(err, err_size, "%s", cerr);
+                }
+                res = PORT_DISC_BAD_IMAGE;
+            } else if (!disc_chd_hash_sha1(chd, hex, cerr, sizeof(cerr))) {
+                disc_chd_close(chd);
+                if (err != NULL && err_size > 0) {
+                    snprintf(err, err_size, "%s", cerr);
+                }
+                res = PORT_DISC_BAD_FILE;
+            } else {
+                disc_chd_close(chd);
+                disc_matched = disc_find(hex);
+                if (disc_matched != NULL) {
+                    disc_stamp_write(key);
+                    res = PORT_DISC_OK;
+                }
             }
-            return PORT_DISC_BAD_IMAGE;
         }
-        if (!disc_chd_hash_sha1(chd, hex, cerr, sizeof(cerr))) {
-            disc_chd_close(chd);
-            if (err != NULL && err_size > 0) {
-                snprintf(err, err_size, "%s", cerr);
-            }
-            return PORT_DISC_BAD_FILE;
-        }
-        disc_chd_close(chd);
-        disc_matched = disc_find(hex);
-        if (disc_matched != NULL) {
-            disc_stamp_write(key);
-            return PORT_DISC_OK;
-        }
-        return PORT_DISC_BAD_IMAGE;
+        disc_matched = saved_matched;
+        return res;
     }
     if (st.size >= 100LL * 1024 * 1024 && (st.size % DISC_RAW_SECTOR) != 0 && (st.size % DISC_ISO_SECTOR) == 0) {
         port_file_close(fd);
@@ -495,6 +505,7 @@ int port_disc_verify(const char *path, char *err, size_t err_size) {
     }
     if (disc_stamp_hit(key)) {
         port_file_close(fd);
+        disc_matched = saved_matched;
         return PORT_DISC_OK;
     }
     {
@@ -511,6 +522,7 @@ int port_disc_verify(const char *path, char *err, size_t err_size) {
                 if (err != NULL && err_size > 0) {
                     snprintf(err, err_size, "cannot read %s: %s", bin, strerror(errno));
                 }
+                disc_matched = saved_matched;
                 return PORT_DISC_BAD_FILE;
             }
             if (n == 0) {
@@ -525,9 +537,10 @@ int port_disc_verify(const char *path, char *err, size_t err_size) {
         disc_matched = disc_find(hex);
         if (disc_matched != NULL) {
             disc_stamp_write(key);
-            return PORT_DISC_OK;
+            res = PORT_DISC_OK;
         }
-        return PORT_DISC_BAD_IMAGE;
+        disc_matched = saved_matched;
+        return res;
     }
 }
 
@@ -535,6 +548,16 @@ void port_disc_open(const char *path, int check_sha1) {
     char bin[DISC_PATH_MAX];
     PortFileInfo st;
     int fmt;
+
+    if (disc_chd != NULL) {
+        disc_chd_close(disc_chd);
+        disc_chd = NULL;
+    }
+    if (disc_fd >= 0) {
+        port_file_close(disc_fd);
+        disc_fd = -1;
+    }
+    disc_sectors = 0;
 
     if (disc_ends_with_nocase(path, ".cue")) {
         disc_parse_cue(path, bin, sizeof(bin));
